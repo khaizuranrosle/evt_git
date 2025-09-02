@@ -1,7 +1,15 @@
+# macOS system files
 .DS_Store
+
+# RStudio project/session files
 *.Rproj
+.Rproj.user/
+
+# R session files
 .Rhistory
 .RData
+
+# Project output/cache folders
 bm_results/
 pot_results/
 inference_results/
