@@ -1,0 +1,3444 @@
+---
+title: "evt"
+author: "viola cabrini"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# SETUP
+
+```{r }
+rm(list = ls())
+library(gnFit)
+library(tidyverse)
+library(lubridate)
+library(fExtremes)
+library(evd)
+library(evir)
+library(gridExtra)
+library(purrr)
+library(POT)
+library(readr)
+library(tseries)     # runs.test
+library(lmtest)      # dwtest
+library(forecast)    # Box.test 
+library(stringr)
+library(stringi)
+library(sf)
+library(rnaturalearth)
+library(geodata)
+library(fExtremes)
+library(goftest)
+library(zoo)
+```
+
+```{r}
+getwd()
+
+data <- read.csv("~/Desktop/Khai Intern/EVT GIT/dataset_2010_2023.csv", 
+                 header = TRUE, 
+                 stringsAsFactors = FALSE,
+                 )
+data # 46,813 rows of data
+``` 
+
+# 1. Data Manipulation 
+
+## 1.1 Data Audit (analysing datatypes and NA counts)
+```{r}
+str(data) # to analyse datatypes of each column
+data$date <- as.Date(data$date) # changing date column to date datatype
+
+
+colSums(is.na(data)) # province and population have numerous NA values (province 2251, population 987)
+sapply(data[sapply(data, is.numeric)], function(x) sum(!is.finite(x))) # population is the only column with non-finite values (987)
+
+colnames(data)
+```
+
+## 1.2 Data Cleaning (drop invalid rows, create geo_unit and inc_rate columns)
+filter out rows with NA values from total cases and population
+
+```{r}
+data <- data %>% 
+  filter(!is.na(population)) %>% 
+  mutate(geo_unit = ifelse(!is.na(province_code), province_code, country_code),
+         inc_rate = total_cases / population * 100000)
+
+
+## assigning geo unit
+## computing inc_rate by dividing max values by population and multiplying it by a constant = 100,000 for easier number comparison 
+## inc rate essentially represents "Annual Dengue Cases per 100,000 Population"
+
+data # from 46,813 to 45,826 rows of data (filtered out 987 rows)
+```
+
+# 2. Block Maxima (GEV)
+## 2.1 Construct Annual Maxima per geo_unit
+minimum 5 years of data for Block Maxima
+
+```{r}
+# only keep geo_units with at least 5 years of data
+valid_units <- data %>%
+  group_by(geo_unit) %>%
+  summarise(n_years = n_distinct(year[!is.na(inc_rate)]), .groups = "drop") %>%
+  filter(n_years >= 5) %>%
+  pull(geo_unit) # 352 valid geo units out of the original 706 unique geo units
+
+filtered_data <- data %>%
+  filter(geo_unit %in% valid_units) 
+
+filtered_data # filtered down from 45,826 to 39,652 rows
+```
+
+```{r}
+annual_block_maxima <- filtered_data %>%
+  group_by(geo_unit, year) %>%
+  summarise(max_inc_rate = max(inc_rate, na.rm = TRUE), .groups = "drop") 
+```
+
+## 2.2 Analysing Maxima Values
+
+```{r}
+maxima <- annual_block_maxima$max_inc_rate # maxima of incidence rates
+summary(maxima) 
+   #  Min.  1st Qu.   Median     Mean  3rd Qu.     Max. 
+   # 0.000    0.381    8.230   46.527   34.019 4977.994 
+
+table(maxima == 0) # 442 with incidence rate maximas of 0, 3118 with non-0 incidence rate maximas
+# FALSE  TRUE 
+#  3118   442 
+
+# check extreme percentiles (80-100%) of maxima distribution to understand scale of extremes
+quantile(maxima, probs = seq(0.60, 1, 0.05)) 
+
+# 60%        65%        70%        75%        80%        85%        90%        95%       100% 
+#   14.56014   18.69194   24.59573   34.01883   46.55219   67.57745  109.58443  200.74963 4977.99363
+
+annual_block_maxima %>% 
+  filter(max_inc_rate == 0) %>% 
+  pull(geo_unit) %>% 
+  length() # verified 442 cases of 0 incidence rate maximas
+``` 
+
+## 2.3 Maxima Exploratory Visuals (Histogram, Boxplot)
+
+```{r}
+maxima_df <- data.frame(value = maxima)
+filtered_maxima_df <- maxima_df %>% 
+  filter(maxima <= quantile(maxima, 0.9)) # keeping maxima values <= 90th percentile
+
+summary(filtered_maxima_df) # 0, 0.1998, (median = 6.171, mean = 16.0917), 21.879, 109.5559
+
+# Calculate percentiles from 10% to 90%
+percentiles <- quantile(filtered_maxima_df$value, probs = seq(0.1, 1, by = 0.1), na.rm = TRUE)
+
+ggplot(filtered_maxima_df, aes(x = value)) + 
+  geom_histogram(binwidth = 5, fill = 'gold', color = 'black') +
+  # Add vertical lines for each percentile
+  geom_vline(xintercept = percentiles, color = "red", linetype = "dashed") +
+  # Optional: add labels for each line
+  geom_text(data = data.frame(x = percentiles, 
+                              y = rep(Inf, length(percentiles)), 
+                              label = names(percentiles)),
+            aes(x = x, y = y, label = label),
+            angle = 90, vjust = -0.5, hjust = 1, size = 3, inherit.aes = FALSE) +
+  labs(title = 'Histogram of Annual Maxima (Incidence Rate)',
+       x = 'Annual Maxima Dengue Incidence (per 100,000 population)',
+       y = 'Count') +
+  theme_minimal()
+
+
+ggplot(filtered_maxima_df, aes(x = "", y = value)) +
+  geom_boxplot(fill = "skyblue") +
+  coord_flip() +
+  labs(title = "Boxplot of Annual Maxima Dengue Incidence", 
+       y = "Annual Max Dengue Incidence (per 100,000 population)")
+
+```
+## 2.4 GEV Fitting per geo_unit
+using fExtreme's fgev() function
+
+```{r}
+gev_fits <- list()
+geo_unit_list <- unique(annual_block_maxima$geo_unit) # getting list of unique country codes
+geo_unit_list
+
+# 352 unique geo units (originally 706 but we only keep geo_units with >= 5 years of data)
+
+gev_fit_summary <- data.frame(
+  geo_unit = character(),
+  status = character(),
+  stringsAsFactors = FALSE
+)
+
+# looping over each country code to fit GEV
+for (code in geo_unit_list) {
+  # filter data for that country
+  geo_data <- annual_block_maxima %>% 
+    filter(geo_unit == code) %>% 
+    pull(max_inc_rate) # extract max_inc_rate column for that country code
+  
+  # print(code)
+  # print(summary(country_data))
+  # print(sd(country_data))
+  
+  # less than 5 years of data
+  # if (length(geo_data) < 5) {
+  #   gev_fit_summary <- rbind(gev_fit_summary, data.frame(geo_unit = code,
+  #                                                        status = 'Insufficient years of data'))
+  #   next
+  # }
+  
+  # more than 5 years of data
+  fit_result <- tryCatch(
+  {
+    model <- fgev(geo_data)
+    gev_fits[[code]] <- model 
+    gev_fit_summary <- rbind(gev_fit_summary, data.frame(geo_unit = code,
+                                                         status = 'Fit successful'))
+  },
+  error = function(e) {
+    message(paste('GEV fit failed for', code, ':', e$message))
+    gev_fit_summary <<- rbind(gev_fit_summary, data.frame(geo_unit = code,
+                                                          status = 'Fit failed'))
+    }
+  )
+}
+  
+
+table(gev_fit_summary$status) 
+# 0 failed fits due to insufficient years of data
+# 98 failed fits
+# 254 successful fits
+# (total 352 geo units)
+```
+
+## 2.5 Parameter QC (NaN/Inf checks in GEV estimates)
+
+```{r}
+invalid_fits <- list()
+valid_fits <- list()
+
+for (code in geo_unit_list) {
+  if (!(code %in% names(gev_fits))) {
+    # Fit is completely missing, likely failed
+    invalid_fits[[code]] <- "Fit failed: Not in gev_fits"
+  } else {
+    fit <- gev_fits[[code]]
+    params <- fit$estimate
+    if (any(!is.finite(params))) {
+      invalid_fits[[code]] <- "Fit failed: Non-finite parameters"
+    } else {
+      valid_fits[[code]] <- params
+    }
+  }
+}
+```
+
+## 2.6 Diagnostic Plots (GEV Density Overlays, QQplots)
+diagnostic plots for block maxima method
+
+```{r}
+dir.create("bm_results", showWarnings = FALSE)
+
+# Prepare data
+hist_data <- list()
+qq_data <- list()
+geo_units <- names(gev_fits)
+
+# Build data for histogram and QQ plots
+for (code in geo_units) {
+  x <- annual_block_maxima %>%
+    filter(geo_unit == code) %>%
+    pull(max_inc_rate)
+  
+  # if (length(x) < 5) next
+  fit <- gev_fits[[code]]
+  if (is.null(fit)) next
+  
+  params <- fit$estimate
+  
+  # Histogram density
+  x_vals <- seq(min(x), max(x), length.out = 20)
+  gev_density <- evd::dgev(x_vals, loc = params['loc'], scale = params['scale'], shape = params['shape'])
+  
+  hist_data[[code]] <- data.frame(
+    geo_unit = code,
+    x = x_vals,
+    density = gev_density
+  )
+  
+  # QQ plot data
+  empirical <- sort(x)
+  probs <- ppoints(length(empirical))
+  theoretical <- evd::qgev(probs, loc = params['loc'], scale = params['scale'], shape = params['shape'])
+  
+  qq_data[[code]] <- data.frame(
+    geo_unit = code,
+    Theoretical = theoretical,
+    Empirical = empirical
+  )
+}
+
+# Combine all data
+hist_df <- bind_rows(hist_data)
+qq_df <- bind_rows(qq_data)
+raw_hist_df <- annual_block_maxima %>% filter(geo_unit %in% geo_units)
+
+
+# Create multipage PDFs
+geo_unit_chunks <- split(geo_units, ceiling(seq_along(geo_units)/12))
+
+pdf("bm_results/GEV_Histograms.pdf", width = 10, height = 8)
+
+for (chunk in geo_unit_chunks) {
+  try({
+    plot_data <- raw_hist_df %>% filter(geo_unit %in% chunk)
+    density_data <- hist_df %>% filter(geo_unit %in% chunk)
+    
+    if (nrow(plot_data) == 0 | nrow(density_data) == 0) next
+    
+    gg <- ggplot() +
+      geom_histogram(
+        data = plot_data,
+        aes(x = max_inc_rate, y = after_stat(density)),
+        fill = "lightblue",
+        color = "black",
+        binwidth = 5
+      ) +
+      geom_line(
+        data = density_data,
+        aes(x = x, y = density),
+        color = "red"
+      ) +
+      facet_wrap(~geo_unit, scales = "free") +
+      labs(
+        title = "GEV Histogram + Density (Annual Max Dengue Incidence)",
+        x = "Annual Maximum Dengue Incidence Rate (per 100,000 population)",
+        y = "Density"
+      ) +
+      theme_minimal(base_size = 10)
+    
+    print(gg)
+  }, silent = TRUE)
+}
+
+dev.off()
+
+# QQ PLOT PDF
+pdf("bm_results/GEV_QQplots.pdf", width = 10, height = 8)
+
+for (chunk in geo_unit_chunks) {
+  gqq <- ggplot(qq_df %>% filter(geo_unit %in% chunk), aes(x = Theoretical, y = Empirical)) +
+    geom_point(color = "blue", size = 0.8) +
+    geom_abline(slope = 1, intercept = 0, color = "red", linetype = "dashed") +
+    facet_wrap(~geo_unit, scales = "free") +
+    labs(
+      title = "GEV QQ Plots (Annual Max Dengue Incidence)",
+      x = "Theoretical Quantiles (Incidence per 100,000)",
+      y = "Empirical Quantiles (Incidence per 100,000)"
+    ) +
+    theme_minimal(base_size = 10)
+  
+  print(gqq)
+}
+
+dev.off()
+
+```
+
+## 2.6 Export GEV Parameters (CSV)
+
+```{r}
+gev_params <- data.frame()
+
+for (unit in names(gev_fits)) {
+  fit <- gev_fits[[unit]]
+  
+  # Try to extract values safely
+  if (!is.null(fit$estimate)) {
+    estimates <- fit$estimate
+    std_errors <- fit$std.err
+    deviance <- fit$deviance
+    
+    gev_params <- bind_rows(gev_params, data.frame(
+      geo_unit = unit,
+      loc = estimates["loc"],
+      scale = estimates["scale"],
+      shape = estimates["shape"],
+      se_loc = std_errors["loc"],
+      se_scale = std_errors["scale"],
+      se_shape = std_errors["shape"],
+      deviance = deviance
+    ))
+  }
+}
+# Export to CSV
+write.csv(gev_params, "bm_results/GEV_fits_block_maxima.csv", row.names = FALSE)
+```
+
+## 2.7 Export GEV Goodness-of-Fit (CSV)
+computations for AIC/BIC, K-S, Chi, AD, PPCC
+
+```{r}
+# --------------------------------------------------------------------
+# Helper notes:
+# - This script computes classical GEV fit diagnostics for each geo_unit:
+#   log-likelihood-derived AIC/BIC, Kolmogorov–Smirnov (KS),
+#   Chi-square on equiprobable classes, Anderson–Darling (AD) if available,
+#   and the PPCC (Q–Q correlation).
+# - DIC-related functions and outputs have been removed.
+# - Assumes you already have:
+#     * 'gev_fits' : a named list with elements like those returned by evd::fgev()
+#     * 'annual_block_maxima' : a data frame with columns 'geo_unit' and 'max_inc_rate'
+# --------------------------------------------------------------------
+
+# Container for results
+gev_results <- list()
+
+for (code in names(gev_fits)) {
+  fit <- gev_fits[[code]]
+  # Skip if fit is missing or has non-finite estimates
+  if (is.null(fit) || any(!is.finite(fit$estimate))) next
+
+  # Data for the current geo_unit
+  x <- annual_block_maxima %>%
+    filter(geo_unit == code) %>%
+    pull(max_inc_rate)
+
+  # Extract MLE parameters (evd::fgev uses names loc / scale / shape)
+  params <- fit$estimate
+  loc   <- params[["loc"]]
+  scale <- params[["scale"]]
+  shape <- params[["shape"]]
+
+  # ---- (1) Log-likelihood, AIC, BIC ----
+  loglik <- sum(evd::dgev(x, loc = loc, scale = scale, shape = shape, log = TRUE))
+  k <- 3L                  # number of parameters: loc, scale, shape
+  n <- length(x)
+  AIC <- -2 * loglik + 2 * k
+  BIC <- -2 * loglik + log(n) * k
+
+  # ---- (2) Kolmogorov–Smirnov test ----
+  # Uses the fitted CDF as the null; note this is a composite test (params estimated).
+  ks_test <- stats::ks.test(
+    x,
+    function(q) evd::pgev(q, loc = loc, scale = scale, shape = shape)
+  )
+
+  # ---- (3) Chi-square on equiprobable classes ----
+  # Create ~10 equiprobable bins under the empirical distribution,
+  # then compare observed counts with GEV-theoretical expected counts.
+  breaks <- quantile(x, probs = seq(0, 1, length.out = 11), names = FALSE)
+  # Ensure strictly increasing breaks to avoid zero-width bins
+  breaks <- unique(breaks)
+  if (length(breaks) < 5 ) {
+    # Fallback: use pretty() if quantiles collapse (e.g., too many ties)
+    breaks <- pretty(range(x), n = 10)
+  }
+  hist_obj  <- hist(x, breaks = breaks, plot = FALSE)
+  observed  <- hist_obj$counts
+  # Expected counts from the fitted model
+  cdf_at_breaks <- evd::pgev(breaks, loc = loc, scale = scale, shape = shape)
+  expected_probs <- diff(cdf_at_breaks)
+  expected <- n * expected_probs
+  # Guard against zeros in expected (stability for the statistic)
+  expected[expected == 0] <- 1e-6
+  chi_square <- sum((observed - expected)^2 / expected)
+  chi_df     <- length(observed) - 1
+  chi_pval   <- stats::pchisq(chi_square, df = chi_df, lower.tail = FALSE)
+
+  # ---- (4) Anderson–Darling (as in your code) ----
+  # 'gnfit' may come from a GOF package; wrapped in tryCatch to avoid hard failures.
+  ad_test <- tryCatch({
+    gnfit(x, dist = "gev", pr = params)
+  }, error = function(e) {
+    message(paste("AD Test failed for", code, ":", e$message))
+    return(NULL)
+  })
+  ad_stat <- if (!is.null(ad_test)) ad_test$Ander else NA_real_
+  ad_pval <- if (!is.null(ad_test)) ad_test$Apval else NA_real_
+
+  # ---- (5) PPCC (Q–Q correlation) ----
+  empirical   <- sort(x)
+  probs       <- ppoints(length(empirical))
+  theoretical <- evd::qgev(probs, loc = loc, scale = scale, shape = shape)
+  ppcc <- if (length(empirical) == length(theoretical)) {
+    stats::cor(empirical, theoretical)
+  } else {
+    NA_real_
+  }
+
+  # ---- Save row for this geo_unit (DIC fields removed) ----
+  gev_results[[code]] <- data.frame(
+    geo_unit   = code,
+    AIC        = AIC,
+    BIC        = BIC,
+    KS_stat    = as.numeric(ks_test$statistic),
+    KS_pval    = ks_test$p.value,
+    ChiSq_stat = chi_square,
+    ChiSq_df   = chi_df,
+    ChiSq_pval = chi_pval,
+    AD_stat    = ad_stat,
+    AD_pval    = ad_pval,
+    PPCC       = ppcc,
+    row.names  = NULL
+  )
+}
+
+# ---- Final table + export ----
+gev_fit_stats <- dplyr::bind_rows(gev_results)
+write.csv(gev_fit_stats, "bm_results/GEV_fit_statistics.csv", row.names = FALSE)
+
+colnames(gev_fit_stats)
+```
+
+# 3. Peaks Over Threshold (POT)
+minimum 5 maxima values for POT (length(X) >= 5)
+```{r}
+valid_units <- data %>%
+  group_by(geo_unit) %>%
+  summarise(n_years = n_distinct(year[!is.na(inc_rate)]), .groups = "drop") %>%
+  pull(geo_unit) # 
+
+filtered_data <- data %>%
+  filter(geo_unit %in% valid_units) 
+
+filtered_data # filtered down from 46,813 to 45,826 rows
+```
+
+## 3.1 Candidate Thresholds: Visual Diagnostics
+### 3.1.1 mrlplot() (Quantile Thresholds)
+mean residual life (MRL) plot for threshold selection using quantiles
+- MRL plot shows the average exceedance above a threshold vs the threshold
+- in POT modelling we look for range of thresholds where curve is approximately linear (with stable Cis)
+- vertical dashes (quantile lines) allows for visual comparison of threshold candidates to where MRL looks linear
+
+
+```{r}
+# Quantiles & styling (shared)
+quant <- c(0.05, 0.10, 0.15, 0.20, 0.25, 0.50, 0.75, 0.80, 0.85, 0.90, 0.95)
+quant_colors <- c(
+  "rosybrown1","pink3","magenta","purple","blue",
+  "darkgreen","forestgreen","goldenrod","red","orange","cyan"
+)
+stopifnot(length(quant) == length(quant_colors))
+quant_labels <- paste0(quant * 100, "%")
+
+# Output dirs (no stray spaces)
+out_dir <- "~/Desktop/Khai Intern/EVT FINAL/pot_results/threshold_selection"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+## ---- 1) MRL plots FIRST ----
+pdf(file.path(out_dir, "mrl_plots_with_legend_quant.pdf"), width = 14, height = 10)
+
+# Page 1: legend
+par(mfrow = c(1, 1), mar = c(0, 0, 2, 0))
+plot(NA, xlim = c(0, 1), ylim = c(0, 1), type = "n", axes = FALSE, xlab = "", ylab = "")
+legend(
+  "center",
+  legend = quant_labels,
+  col    = quant_colors,
+  lty    = 2,
+  lwd    = 2,
+  cex    = 1.4,
+  title  = "Quantile Reference Lines",
+  bty    = "n"
+)
+
+# Pages 2+: MRL plots in 5x5 grid
+par(mfrow = c(5, 5), mar = c(4.2, 4.2, 2.5, 1.5))
+plot_count <- 0
+
+for (code in unique(filtered_data$geo_unit)) {
+  X <- filtered_data %>%
+    filter(geo_unit == code) %>%
+    pull(inc_rate)
+
+  # Skip degenerate series
+  if (length(X) < 5 || all(is.na(X))) {
+    plot.new(); title(main = paste(code, "(insufficient data)"), cex.main = 0.9)
+    next
+  }
+
+  # Pre-compute quantile values (NA-safe)
+  qvals <- tryCatch(quantile(X, probs = quant, na.rm = TRUE), error = function(e) NA)
+
+  tryCatch({
+    mrlplot(X, main = code)
+
+    # Add vertical reference lines for quantiles (when available)
+    if (all(is.finite(qvals))) {
+      for (i in seq_along(qvals)) {
+        abline(v = qvals[i], col = quant_colors[i], lty = 2, lwd = 1.5)
+      }
+    }
+    plot_count <- plot_count + 1
+    # mfrow auto-paginates; no need to reset par()
+
+  }, error = function(e) {
+    plot.new()
+    title(main = paste(code, "(MRL failed)"), cex.main = 0.9)
+    mtext(e$message, line = -1.2, cex = 0.7)
+  })
+}
+
+dev.off()
+cat("Total MRL plots generated:", plot_count, "\n")
+```
+
+### 3.1.2  tcplot() (Quantile Thresholds)
+tcplot() from POT package
+
+threshold selection plot; a good threshold is one where both estimates stabilise; suggesting the GPD approximation is valid from that threshold onwards
+
+using quantiles to select threshold.
+- threshold choice plot shows how GPD parameters (shape xi and scale Beta) estimated from exceedances changes as we vary threshold u
+- stability (flat-ish curves with reasonable CIs) over a range of u suggests that range is suitable threshold for POT modelling
+- adding vertically dashed lines representing quantiles so we can visually check where the quantiles sit relative to stability region
+
+```{r}
+## ---- 2) TC plots AFTER MRL ----
+pdf(file.path(out_dir, "POT_tcplots_all_quant.pdf"), width = 14, height = 10)
+
+# Page 1: legend
+par(mfrow = c(1, 1), mar = c(0, 0, 2, 0))
+plot(1, type = "n", axes = FALSE, xlab = "", ylab = "", main = "Quantile Threshold Legend")
+legend("center", legend = quant_labels, col = quant_colors,
+       lty = 2, lwd = 2, cex = 1.2,
+       title = "Vertical Lines = Quantile Thresholds", bty = "n")
+
+# Pages 2+: TC plots in 4x6 grid
+par(
+  mfrow = c(4, 6),
+  mar = c(4.2, 4.2, 2.8, 1.5),
+  oma = c(1, 1, 2, 1),
+  cex.main = 0.85,
+  cex.lab = 0.8,
+  cex.axis = 0.7
+)
+
+plot_count <- 0
+
+for (code in unique(filtered_data$geo_unit)) {
+  X <- filtered_data %>%
+    filter(geo_unit == code) %>%
+    pull(inc_rate)
+
+  if (length(X) < 5 || all(is.na(X))) {
+    plot.new(); title(main = paste(code, "(insufficient data)"), cex.main = 0.9)
+    next
+  }
+
+  # Compute robust u range (avoid min==max issues)
+  umin <- suppressWarnings(quantile(X, 0.0001, na.rm = TRUE))
+  umax <- suppressWarnings(quantile(X, 0.9999, na.rm = TRUE))
+  if (!is.finite(umin) || !is.finite(umax) || umin >= umax) {
+    umin <- min(X, na.rm = TRUE)
+    umax <- max(X, na.rm = TRUE)
+  }
+
+  tryCatch({
+    tcplot(X, u.range = c(umin, umax))
+    title(main = code, line = 0.5)
+
+    # Add quantile lines
+    qvals <- quantile(X, probs = quant, na.rm = TRUE)
+    for (i in seq_along(qvals)) {
+      abline(v = qvals[i], col = quant_colors[i], lty = 2, lwd = 1.5)
+    }
+
+    plot_count <- plot_count + 1
+    # mfrow auto-paginates; no need to reset par()
+
+  }, error = function(e) {
+    plot.new()
+    title(main = paste(code, "(TC plot failed)"), cex.main = 0.9)
+    mtext(e$message, line = -1.2, cex = 0.7)
+  })
+}
+
+dev.off()
+cat("Total TC plots with quantile lines generated:", plot_count, "\n")
+
+```
+### 3.1.3: mrlplot() (Percent-of-Max Overlays)
+to select a suitable threshold 'u' for GPD fitting
+- similar to mrlplot() quantile method; just using percentage of maximum to calculate potential thresholds.
+- for many geounits the max is tiny, so % of max(X) thresholds are also tiny and fall outside of the x-range that mrlplot() draws. 
+- blank/one-dot MRLs are geounits with too few positive/non-zero values (or too few distinct values) to compute a mean residual life curve; so mrlplot() collapses to a dot or near-flat nothing
+
+```{r}
+# # --- settings: % of max(X) thresholds ---
+# perc <- c(0.001, 0.0015, 0.0020, 0.0025, 0.005, 0.01)   # 0.1% ... 1% of max
+# perc_colors <- c("yellow","pink","magenta","purple","blue","cyan")
+# stopifnot(length(perc) == length(perc_colors))
+# perc_labels <- paste0(formatC(perc * 100, format = "f", digits = 3), "% of max")
+# 
+# # Open PDF
+# pdf("pot_results/threshold_selection/plots/mrl_plots_with_legend_perc.pdf", width = 14, height = 10)
+# 
+# # page 1: legend page
+# par(mfrow = c(1, 1)); plot.new()
+# legend("center",
+#        legend = perc_labels,
+#        col = perc_colors, lty = 2, lwd = 2, cex = 1.4,
+#        title = "% * max(X) Reference Lines", bty = "n")
+# 
+# # page 2+: MRL plots
+# par(mfrow = c(5, 5), mar = c(4.2, 4.2, 2.5, 1.5))
+# plot_count <- 0
+# 
+# for (code in unique(filtered_data$geo_unit)) {
+#   X <- filtered_data %>%
+#        dplyr::filter(geo_unit == code) %>%
+#        dplyr::pull(inc_rate)
+# 
+#   if (length(X) < 5 || all(is.na(X))) {
+#     message("Skipped ", code, " - insufficient data"); next
+#   }
+#   
+#   # if (all(is.na(X))) {
+#   #   message("Skipped ", code, " - all NA values"); next
+#   # }
+# 
+#   maxX <- max(X, na.rm = TRUE)
+#   if (!is.finite(maxX) || maxX <= 0) {
+#     message("Skipped ", code, " - non-finite/zero max"); next
+#   }
+# 
+#   # thresholds: percent-of-maximum (NOT quantiles)
+#   perc_values <- perc * maxX
+# 
+#   tryCatch({
+#     mrlplot(X, main = code)
+# 
+#     # draw only lines that fall within current x-limits
+#     xl <- par("usr")[1:2]
+#     for (i in seq_along(perc_values)) {
+#       v <- perc_values[i]
+#       if (is.finite(v) && v >= xl[1] && v <= xl[2]) {
+#         abline(v = v, col = perc_colors[i], lty = 2, lwd = 1.5)
+#       }
+#     }
+# 
+#     plot_count <- plot_count + 1
+#     if (plot_count %% 25 == 0) par(mfrow = c(5, 5))
+#   }, error = function(e) {
+#     message("MRL plot failed for ", code, ": ", e$message)
+#   })
+# }
+# 
+# dev.off()
+```
+
+### 3.1.4 tcplot() (Percent-of-Max Overlays)
+almost the same structure as earlier tcplot() with quantile-based vertical lines
+but instead here, we mark percent-of-maximum exceedance thresholds instead of distribution percentiles
+- perc is vector of fractions of the maximum observed value (e.g 0.001 is 0.1% of max)
+- same thing; tcplot() shows how estimated GPD shape (xi) and scale (Beta) change with different threshold values u
+
+
+note: on many geounits the x-axis of tcplot() starts well to the right, so 0.1-1% of the max sits outside the visible x range so no dashed lines appear
+```{r}
+# # define quantiles to annotate
+# 
+#  
+# # quantiles_to_show <- c(0.15, 0.20 ,0.25, 0.51, 0.75, 0.80, 0.85, 0.90, 0.95, 0.99)
+# # quantile_colors <- c("pink", "magenta", "purple", "blue", "darkgreen", "forestgreen", 
+# #                      "goldenrod", "red", "orange", "cyan")
+# # quantile_labels <- paste0(quantiles_to_show * 100, "%")
+# 
+# perc <- c(0.001, 0.0015, 0.0020 ,0.0025, 0.005, 0.01)
+# perc_colors <- c("yellow","pink","magenta","purple","blue","cyan")
+# perc_labels <- paste0(perc * 100, "%")
+# 
+# # Open PDF to save tcplots
+# pdf("pot_results/threshold_selection/plots/POT_tcplots_all_perc.pdf", width = 14, height = 10)
+# 
+# # page 1: legend only
+# plot(1, type = "n", axes = FALSE, xlab = "", ylab = "", main = "Quantile Threshold Legend")
+# 
+# legend("center", legend = perc_labels,
+#        col = perc_colors, lty = 2, lwd = 2, cex = 1.2,
+#        title = "Vertical Lines = Quantile Thresholds", bty = "n")
+# 
+# # page 2: MRL plots 
+# par(
+#   mfrow = c(4, 6),  # 4 rows × 6 columns = 24 plots per page
+#   mar = c(4.2, 4.2, 2.8, 1.5),
+#   oma = c(1, 1, 2, 1),
+#   cex.main = 0.85,
+#   cex.lab = 0.8,
+#   cex.axis = 0.7
+# )
+# 
+# plot_count <- 0
+# 
+# for (code in unique(filtered_data$geo_unit)) {
+#   X <- filtered_data %>%
+#     filter(geo_unit == code) %>%
+#     pull(inc_rate)
+#   
+#   if (length(X) < 5 || all(is.na(X))) next
+#   # if (all(is.na(X))) next
+# 
+#   try({
+#     # Generate tcplot
+#     tcplot(X, u.range = c(quantile(X, 0.0001, na.rm = TRUE), quantile(X, 0.9999, na.rm = TRUE)))
+#     title(main = code, line = 0.5)
+# 
+#     # Add quantile lines
+#     perc_values <- perc * max(X, na.rm = TRUE)
+#     for (i in seq_along(perc_values)) {
+#       abline(v = perc_values[i], col = perc_colors[i], lty = 2, lwd = 1.5)
+#     }
+# 
+#     plot_count <- plot_count + 1
+# 
+#     # Start new page after every 24 plots
+#     if (plot_count %% 24 == 0) {
+#       par(mfrow = c(4, 6))  # reset layout
+#     }
+# 
+#   }, silent = TRUE)
+# }
+# 
+# dev.off()
+# 
+# cat("Total tcplots with quantile lines generated:", plot_count, "\n")
+```
+
+## 3.2 GPD Fits Across Thresholds
+making three lists to collect GPD fits done three ways: 
+- Maximum Likelihood Estimation, MLE (gpdFit(type = 'mle'))
+  = finds parameters that maximise the likelihood of observing the given data
+- Penalised Maximum Likelihood Estimation, PMLE (POT::fpot())
+  = adds penalty term to likelihood function to prevent overfitting (especially with limited data)
+- Probability Weighted Moments, PWM (gpdFit::type = 'pwm')
+  = parameter estimation technique useful in EVT especially for GEV. relies on calculating moments of data weighted by probabilities
+  
+
+for each geo_unit, we try a grid of thresholds u. at each u, we fit a GPD three ways (MLE, PMLE, PWM) and record shape (xi) and scale (B), plus metadata (no. of exceedances, which threshold rule, etc)
+
+export one csv per method. later used to:
+- check parameter stability vs threshold (pick a good u)
+- run i.i.d tests on exceedances per u
+- choose which estimator (MLE, PMLE, PWM) behaves best
+- compute return levels at the chosen u
+
+### 3.2.1 Fit MLE/PMLE/PWM Across Threshold Grid per geo_unit
+```{r}
+# Creating a directory
+dir.create('pot_results', showWarnings = FALSE)
+dir.create('pot_results/threshold_selection', showWarnings = FALSE)
+out_dir <- "pot_results/threshold_selection/fits"
+dir.create(out_dir, showWarnings = FALSE)
+
+# Initialize result lists for each method
+gpd_results_mle <- list()
+gpd_results_pmle <- list()
+gpd_results_pwm <- list()
+
+# main loop over each geounit
+for (code in unique(filtered_data$geo_unit)) {
+  X <- filtered_data %>%
+    filter(geo_unit == code) %>%
+    pull(inc_rate)
+
+X <- X[!is.na(X)]
+ if (length(X) < 5) next
+
+  # max_X <- max(X)
+  # p05 <- quantile(X, 0.05)
+  # 
+  # if (0.001 * max_X < p05) {
+  #   # Use fixed proportions of max(X)
+  #   percentiles <- seq(0.001, 0.01, by = 0.0005)
+  #   thresholds <- percentiles * max_X
+  #   threshold_method <- "perc"
+  # } else {
+    # Use empirical percentiles
+    percentiles <- seq(0.05, 0.95, by = 0.05)
+    thresholds <- quantile(X, percentiles)
+    # threshold_method <- "quant"
+    
+  # === Loop over thresholds ===
+  for (i in seq_along(thresholds)) {
+    u <- thresholds[i]
+    p <- percentiles[i]
+    exc <- X[X > u]
+    # if (length(exc) < 5) next
+
+    # --- MLE ---
+    fit_mle <- tryCatch(gpdFit(X, u = u, type = "mle"), error = function(e) NULL)
+    if (!is.null(fit_mle)) {
+      gpd_results_mle[[length(gpd_results_mle) + 1]] <- data.frame(
+        geo_unit = code,
+        threshold = u,
+        percentile = p,
+        n_blocks = length(X),
+        # threshold_method = threshold_method,
+        n_exceedances = length(exc),
+        xi = fit_mle@fit$par.ests["xi"],
+        beta = fit_mle@fit$par.ests["beta"],
+        method = "MLE"
+      )
+    }
+
+    # --- PMLE ---
+    fit_pmle <- tryCatch(fpot(X, threshold = u, std.err = FALSE), error = function(e) NULL)
+    if (!is.null(fit_pmle)) {
+      gpd_results_pmle[[length(gpd_results_pmle) + 1]] <- data.frame(
+        geo_unit = code,
+        threshold = u,
+        percentile = p,
+        n_blocks = length(X),
+        # threshold_method = threshold_method,
+        n_exceedances = length(exc),
+        xi = fit_pmle$estimate["shape"],
+        beta = fit_pmle$estimate["scale"],
+        method = "PMLE"
+      )
+    }
+
+    # --- PWM ---
+    fit_pwm <- tryCatch(gpdFit(X, u = u, type = "pwm"), error = function(e) NULL)
+    if (!is.null(fit_pwm)) {
+      gpd_results_pwm[[length(gpd_results_pwm) + 1]] <- data.frame(
+        geo_unit = code,
+        threshold = u,
+        percentile = p,
+        n_blocks = length(X),
+        # threshold_method = threshold_method,
+        n_exceedances = length(exc),
+        xi = fit_pwm@fit$par.ests["xi"],
+        beta = fit_pwm@fit$par.ests["beta"],
+        method = "PWM"
+      )
+    }
+  }
+
+}
+
+
+# === Save each method's results as CSV ===
+write.csv(do.call(rbind, gpd_results_mle), file.path(out_dir, "gpd_results_mle.csv"), row.names = FALSE)
+write.csv(do.call(rbind, gpd_results_pmle), file.path(out_dir, "gpd_results_pmle.csv"), row.names = FALSE)
+write.csv(do.call(rbind, gpd_results_pwm), file.path(out_dir, "gpd_results_pwm.csv"), row.names = FALSE)
+
+```
+
+## 3.3 IID Tests on Exceedances per Threshold
+### 3.3.1 Define IID Test Function (runs, Ljung-Box, Durbin-Watson)
+
+for each geounit-threshold u row in each GPD-fit csv, test whether exceedances above u look i.i.d. run three independence diagnostics:
+- Runs test (tseries::runs.test) on a binary sequence (above/below median) -> detects clustering
+- Ljung-Box (Box.test) on raw exceedances -> tests for autocorrelation across several lags
+- Durbin-Watson (lmtest::dwtest) using intercept-only regression -> basicallt checks AR(1)-type correlation in residuals
+
+each test returns a p-value; small p-value implies evidence of dependence (reject null hypothesis)
+
+```{r}
+# IID test function (with xi and beta retained) 
+test_iid <- function(estimates_file, output_csv, plot_prefix = NULL) {
+  estimates <- read_csv(estimates_file)
+  iid_results <- list()
+
+  for (i in seq_len(nrow(estimates))) {
+    row <- estimates[i, ]
+    code <- row$geo_unit
+    u <- row$threshold
+    xi <- row$xi
+    beta <- row$beta
+    # label <- ifelse(is.na(row$percentile), "1%max", paste0(row$percentile * 100, "%"))
+    # threshold_method <- row$threshold_method
+
+    # Retrieve original data for that geo_unit
+    X <- filtered_data %>%
+      dplyr::filter(geo_unit == code) %>%
+      dplyr::pull(inc_rate) %>%
+      na.omit()
+
+    # Compute exceedances above the threshold
+    exceedances <- X[X > u] - u
+
+    # Skip if not enough exceedances or constant values
+    if (length(exceedances) < 2 || sd(exceedances) == 0 || anyNA(exceedances)) next
+    # if (sd(exceedances) == 0 || anyNA(exceedances)) next
+
+    # === IID TESTS ===
+
+    # 1. Runs test (on binary signs)
+    runs_p <- tryCatch({
+      signs <- ifelse(exceedances > median(exceedances), 1, 0)
+      runs.test(as.factor(signs))$p.value
+    }, error = function(e) NA)
+
+    # 2. Ljung-Box test
+    lb_p <- tryCatch({
+      Box.test(exceedances, type = "Ljung-Box")$p.value
+    }, error = function(e) NA)
+
+    # 3. Durbin-Watson test
+    dw_p <- tryCatch({
+      fit <- lm(exceedances ~ 1)
+      dwtest(fit)$p.value
+    }, error = function(e) NA)
+
+    # Store result row, including xi and beta
+    iid_results[[length(iid_results) + 1]] <- data.frame(
+      geo_unit = code,
+      threshold = u,
+      percentile = row$percentile,
+      # threshold_method = threshold_method,
+      n_blocks = length(X),
+      xi = xi,
+      beta = beta,
+      # label = label,
+      n_exceedances = length(exceedances),
+      runs_pvalue = runs_p,
+      ljung_box_pvalue = lb_p,
+      durbin_watson_pvalue = dw_p
+    )
+  }
+
+  # Combine and save all results
+  if (length(iid_results) > 0) {
+    iid_df <- bind_rows(iid_results)
+    write_csv(iid_df, output_csv)
+    message("✅ IID test results written to: ", output_csv)
+    print(iid_df)
+  } else {
+    message("⚠️ No valid IID results found in: ", estimates_file)
+  }
+}
+
+```
+
+### 3.3.2 Apply IID Tests to each Fit CSV; Export Results (CSV)
+
+```{r}
+# directories
+fits_dir <- "pot_results/threshold_selection/fits"
+sum_dir  <- "pot_results/threshold_selection/summaries"
+dir.create(sum_dir, recursive = TRUE, showWarnings = FALSE)
+
+# run IID tests with correct file paths
+test_iid(file.path(fits_dir, "gpd_results_mle.csv"),
+         file.path(sum_dir,  "iid_results_mle.csv"))
+
+test_iid(file.path(fits_dir, "gpd_results_pwm.csv"),
+         file.path(sum_dir,  "iid_results_pwm.csv"))
+
+test_iid(file.path(fits_dir, "gpd_results_pmle.csv"),
+         file.path(sum_dir,  "iid_results_pmle.csv"))
+
+```
+
+## 3.4 Threshold Selection (Rule-Based)
+### 3.4.1 Define Selection Function (select_iid_thresholds)
+
+```{r}
+select_iid_thresholds <- function(iid_file, output_csv) {
+  iid_df <- read_csv(iid_file)
+
+  # Filter for rows where all tests pass (i.i.d. confirmed)
+  iid_valid <- iid_df %>%
+    filter(
+      runs_pvalue > 0.06,
+      ljung_box_pvalue > 0.06,
+      durbin_watson_pvalue > 0.06
+    )
+
+  # Pick the lowest threshold (smallest value) per geo_unit
+  iid_best <- iid_valid %>%
+    group_by(geo_unit) %>%
+    arrange(threshold) %>%
+    slice(1) %>%
+    ungroup()
+
+  # Save and return
+  write_csv(iid_best, output_csv)
+  message("✅ Best i.i.d. thresholds saved to: ", output_csv)
+  print(iid_best)
+}
+
+```
+
+### 3.4.2 Apply Selection per Estimator; Export Chosen Thresholds (CSV)
+
+```{r}
+sum_dir <- "pot_results/threshold_selection/summaries"
+dir.create(sum_dir, recursive = TRUE, showWarnings = FALSE)
+
+select_iid_thresholds(file.path(sum_dir, "iid_results_mle.csv"),
+                      file.path(sum_dir, "best_iid_thresholds_mle.csv"))
+
+select_iid_thresholds(file.path(sum_dir, "iid_results_pwm.csv"),
+                      file.path(sum_dir, "best_iid_thresholds_pwm.csv"))
+
+select_iid_thresholds(file.path(sum_dir, "iid_results_pmle.csv"),
+                      file.path(sum_dir, "best_iid_thresholds_pmle.csv"))
+
+```
+
+Results interpretation: looking at the pvalues, if greater than 0.05 then the H0 is satisfied and the exceedances are independent! 
+
+## 3.5 Goodness-of-Fit at Selected Thresholds (GPD)
+### 3.5.1 Define GoF Function (log-likelihood, AIC/BIC, KS, AD, PPCC)
+
+```{r}
+evaluate_gof <- function(fit_df, method_name) {
+  gof_results <- list()
+  
+  for (i in seq_len(nrow(fit_df))) {
+    row <- fit_df[i, ]
+    code <- row$geo_unit
+    u <- row$threshold
+    xi <- row$xi
+    theta <- row$beta  # scale
+    n_year <- row$n_blocks
+
+    # Validate parameters
+    if (is.na(xi) || is.na(theta) || theta <= 0 || !is.finite(xi)) next
+
+    # Retrieve data
+    X <- filtered_data %>%
+      filter(geo_unit == code) %>%
+      pull(inc_rate) %>%
+      na.omit()
+
+    exceedances <- X[X > u]
+    if (length(exceedances) < 2) next
+
+    ## 1. === Log-likelihood, AIC, BIC === 
+    loglik <- tryCatch({
+      sum(evd::dgpd(exceedances - u, loc = 0, scale = theta, shape = xi, log = TRUE))
+    }, error = function(e) NA)
+
+    if (is.na(loglik)) next
+
+    k <- 2
+    n <- length(exceedances)
+    aic <- -2 * loglik + 2 * k
+    bic <- -2 * loglik + k * log(n)
+
+    ## 2. === Kolmogorov-Smirnov Test === 
+    ks_test <- tryCatch({
+      ks.test(
+        exceedances,
+        function(x) evd::pgpd(x - u, loc = 0, scale = theta, shape = xi)
+      )
+    }, error = function(e) NULL)
+
+    ks_stat <- if (!is.null(ks_test)) ks_test$statistic else NA
+    ks_pval <- if (!is.null(ks_test)) ks_test$p.value else NA
+
+    ## 3. === Chi-squared Test ===
+    chisq_stat <- NA
+    chisq_p <- NA
+    try({
+      breaks <- quantile(exceedances, probs = seq(0, 1, length.out = 11))
+      observed <- hist(exceedances, breaks = breaks, plot = FALSE)$counts
+      expected_probs <- diff(evd::pgpd(breaks - u, loc = 0, scale = theta, shape = xi))
+      expected <- n * expected_probs
+      valid <- expected > 0
+      if (sum(valid) > 1) {
+        chisq_stat <- sum((observed[valid] - expected[valid])^2 / expected[valid])
+        chisq_p <- pchisq(chisq_stat, df = sum(valid) - 1, lower.tail = FALSE)
+      }
+    }, silent = TRUE)
+
+    ## 4. === Anderson-Darling Test (gnfit) ===
+    ad_stat <- NA
+    ad_pval <- NA
+    ad_test <- tryCatch({
+      gnfit(
+        dat = exceedances,
+        dist = 'gpd',
+        pr = c(scale = theta, shape = xi),
+        threshold = u
+      )
+    }, error = function(e) NULL)
+
+    if (!is.null(ad_test)) {
+      ad_stat <- ad_test$Ander
+      ad_pval <- ad_test$Apval
+    }
+
+    ## 5. === PPCC ===
+    empirical <- sort(exceedances)
+    probs <- ppoints(length(empirical))
+    theoretical <- tryCatch({
+      qgpd(probs, shape = xi, scale = theta, loc = 0)
+    }, error = function(e) rep(NA, length(probs)))
+
+    ppcc <- if (length(empirical) == length(theoretical) && all(is.finite(theoretical))) {
+      round(cor(empirical, theoretical), 3)
+    } else NA
+
+    ## Store result 
+    gof_results[[length(gof_results) + 1]] <- data.frame(
+      geo_unit = code,
+      threshold = u,
+      percentile = row$percentile,
+      # threshold_method = row$threshold_method,
+      n_exceedances = row$n_exceedances,
+      n_year = length(X),
+      xi = xi,
+      beta = theta,
+      loglik = loglik,
+      AIC = aic,
+      BIC = bic,
+      KS_stat = ks_stat,
+      KS_p = ks_pval,
+      ChiSq_stat = chisq_stat,
+      ChiSq_p = chisq_p,
+      AD_stat = ad_stat,
+      AD_p = ad_pval,
+      PPCC = ppcc,
+      method = method_name
+    )
+  }
+
+  return(bind_rows(gof_results))
+}
+
+```
+
+### <<3.5.1 NEW CHUNK TEST USING EXCESSES>>
+```{r}
+evaluate_gof <- function(fit_df, method_name) {
+  gof_results <- list()
+  
+  for (i in seq_len(nrow(fit_df))) {
+    row <- fit_df[i, ]
+    code <- row$geo_unit
+    u <- row$threshold
+    xi <- row$xi
+    theta <- row$beta  # scale
+    n_year <- row$n_blocks
+
+    # Validate parameters
+    if (is.na(xi) || is.na(theta) || theta <= 0 || !is.finite(xi)) next
+
+    # Retrieve data
+    X <- filtered_data %>%
+      filter(geo_unit == code) %>%
+      pull(inc_rate) %>%
+      na.omit()
+
+    # --- use EXCESSES (z), not raw exceedances ---
+    z <- X[X > u] - u
+    if (length(z) < 2) next
+
+    ## 1. === Log-likelihood, AIC, BIC === 
+    loglik <- tryCatch({
+      sum(evd::dgpd(z, loc = 0, scale = theta, shape = xi, log = TRUE))
+    }, error = function(e) NA)
+
+    if (is.na(loglik)) next
+
+    k <- 2
+    n <- length(z)
+    aic <- -2 * loglik + 2 * k
+    bic <- -2 * loglik + k * log(n)
+
+    ## 2. === Kolmogorov-Smirnov Test === 
+    ks_test <- tryCatch({
+      ks.test(
+        z,
+        function(x) evd::pgpd(x, loc = 0, scale = theta, shape = xi)
+      )
+    }, error = function(e) NULL)
+
+    ks_stat <- if (!is.null(ks_test)) ks_test$statistic else NA
+    ks_pval <- if (!is.null(ks_test)) ks_test$p.value else NA
+
+    ## 3. === Chi-squared Test ===
+    chisq_stat <- NA
+    chisq_p <- NA
+    try({
+      breaks <- quantile(z, probs = seq(0, 1, length.out = 11))
+      observed <- hist(z, breaks = breaks, plot = FALSE)$counts
+      expected_probs <- diff(evd::pgpd(breaks, loc = 0, scale = theta, shape = xi))
+      expected <- n * expected_probs
+      valid <- expected > 0
+      if (sum(valid) > 1) {
+        chisq_stat <- sum((observed[valid] - expected[valid])^2 / expected[valid])
+        chisq_p <- pchisq(chisq_stat, df = sum(valid) - 1, lower.tail = FALSE)
+      }
+    }, silent = TRUE)
+
+    ## 4. === Anderson-Darling Test (gnfit) ===
+    ad_stat <- NA
+    ad_pval <- NA
+    ad_test <- tryCatch({
+      gnfit(
+        dat = z,                 # pass EXCESSES
+        dist = 'gpd',
+        pr = c(scale = theta, shape = xi),
+        threshold = 0            # loc=0 for excesses
+      )
+    }, error = function(e) NULL)
+
+    if (!is.null(ad_test)) {
+      ad_stat <- ad_test$Ander
+      ad_pval <- ad_test$Apval
+    }
+
+    ## 5. === PPCC ===
+    empirical <- sort(z)
+    probs <- ppoints(length(empirical))
+    theoretical <- tryCatch({
+      qgpd(probs, shape = xi, scale = theta, loc = 0)
+    }, error = function(e) rep(NA, length(probs)))
+
+    ppcc <- if (length(empirical) == length(theoretical) && all(is.finite(theoretical))) {
+      round(cor(empirical, theoretical), 3)
+    } else NA
+
+    ## Store result 
+    gof_results[[length(gof_results) + 1]] <- data.frame(
+      geo_unit = code,
+      threshold = u,
+      percentile = row$percentile,
+      # threshold_method = row$threshold_method,
+      n_exceedances = row$n_exceedances,
+      n_year = length(X),
+      xi = xi,
+      beta = theta,
+      loglik = loglik,
+      AIC = aic,
+      BIC = bic,
+      KS_stat = ks_stat,
+      KS_p = ks_pval,
+      ChiSq_stat = chisq_stat,
+      ChiSq_p = chisq_p,
+      AD_stat = ad_stat,
+      AD_p = ad_pval,
+      PPCC = ppcc,
+      method = method_name
+    )
+  }
+
+  return(bind_rows(gof_results))
+}
+
+```
+
+### 3.5.2 Apply GoF Function per geo_unit; Export Results (CSV)
+
+```{r}
+gof_dir <- "pot_results/threshold_selection/summaries/gof"
+dir.create(gof_dir,showWarnings = FALSE)
+
+
+# Load your estimates
+gpd_mle  <- read_csv(file.path(sum_dir, "best_iid_thresholds_mle.csv"))
+gpd_pwm  <- read_csv(file.path(sum_dir, "best_iid_thresholds_pwm.csv"))
+gpd_pmle  <- read_csv(file.path(sum_dir, "best_iid_thresholds_pmle.csv"))
+
+# Evaluate GOF
+gof_mle <- evaluate_gof(gpd_mle, "MLE")
+gof_pwm <- evaluate_gof(gpd_pwm, "PWM")
+gof_pmle <- evaluate_gof(gpd_pmle, "PMLE")
+
+# Save results
+dir.create("pot_results", showWarnings = FALSE)
+write_csv(gof_mle, file.path(gof_dir, "GPD_MLE_fit_statistics.csv"))
+write_csv(gof_pmle, file.path(gof_dir, "GPD_PMLE_fit_statistics.csv"))
+write_csv(gof_pwm, file.path(gof_dir, "GPD_PWM_fit_statistics.csv"))
+
+```
+
+## 3.6 Estimator Choice (Deciding Between MLE, PMLE, PWM) 
+building a comparison table; picking best estimator per geo_unit
+
+```{r}
+# === Load GOF results ===
+mle <- read_csv(file.path(gof_dir, "GPD_MLE_fit_statistics.csv")) %>% mutate(method = "MLE")
+pmle <- read_csv(file.path(gof_dir, "GPD_PMLE_fit_statistics.csv")) %>% mutate(method = "PMLE")
+pwm  <- read_csv(file.path(gof_dir, "GPD_PWM_fit_statistics.csv")) %>% mutate(method = "PWM")
+
+# === Combine all methods ===
+all_gof <- bind_rows(mle, pmle, pwm)
+
+# === Filter out rows with NA or Inf in relevant columns ===
+all_gof_clean <- all_gof %>%
+  filter(
+    !is.na(KS_p), is.finite(KS_p),
+    !is.na(ChiSq_p), is.finite(ChiSq_p),
+    !is.na(AD_p), is.finite(AD_p)
+  )
+
+# === Count p-values > 0.05 for each test by method ===
+gof_summary <- all_gof_clean %>%
+  group_by(method) %>%
+  summarise(
+    KS_pass = sum(KS_p > 0.05),
+    ChiSq_pass = sum(ChiSq_p > 0.05),
+    AD_pass = sum(AD_p > 0.05),
+    .groups = "drop"
+  )
+
+# === Show summary ===
+print(gof_summary)
+
+
+# === Combine all methods ===
+all_gof <- bind_rows(mle, pmle, pwm)
+
+# === Clean the data: remove NA and Inf values for relevant metrics ===
+all_gof_clean <- all_gof %>%
+  filter(
+    is.finite(AIC), is.finite(BIC), is.finite(PPCC)
+  )
+
+# === Compute mean AIC, BIC, and PPCC for each method ===
+mean_stats <- all_gof_clean %>%
+  group_by(method) %>%
+  summarise(
+    mean_AIC = mean(AIC, na.rm = TRUE),
+    mean_BIC = mean(BIC, na.rm = TRUE),
+    mean_PPCC = mean(PPCC, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# === Print nicely ===
+cat("---- Mean AIC ----\n")
+print(mean_stats %>% select(method, mean_AIC))
+
+cat("\n---- Mean BIC ----\n")
+print(mean_stats %>% select(method, mean_BIC))
+
+cat("\n---- Mean PPCC ----\n")
+print(mean_stats %>% select(method, mean_PPCC))
+
+# NEW GOF FUNCTION TEST RESULTS
+# lower AIC/BIC is better
+# higher PPCC is better
+#         KS_pass.     ChiSq_pass.    AD_pass.    mean_AIC.    mean_BIC.    mean_PPCC
+# MLE	    298	         171	          251	        60.03.       60.75        0.960
+# PMLE	  318	         183	          274	        61.54        62.09        0.963
+# PWM	    485	         283 	          426	        65.29        65.78        0.965
+
+
+```
+# 4. Deciding between Block Maxima (GEV) and POT (GPD): Comparison Analysis
+
+```{r}
+# Rename columns for alignment
+# pwm_clean <- pwm %>%
+#   rename(
+#     AIC_POT = AIC,
+#     BIC_POT = BIC,
+#     KS_stat_POT = KS_stat,
+#     KS_pval_POT = KS_p,
+#     ChiSq_stat_POT = ChiSq_stat,
+#     ChiSq_p_POT = ChiSq_p,
+#     AD_stat_POT = AD_stat,
+#     AD_pval_POT = AD_p,
+#     PPCC_POT = PPCC
+#   )
+
+mle_clean <- mle %>%
+  rename(
+    AIC_POT = AIC,
+    BIC_POT = BIC,
+    KS_stat_POT = KS_stat,
+    KS_pval_POT = KS_p,
+    ChiSq_stat_POT = ChiSq_stat,
+    ChiSq_p_POT = ChiSq_p,
+    AD_stat_POT = AD_stat,
+    AD_pval_POT = AD_p,
+    PPCC_POT = PPCC
+  )
+
+gev_clean <- gev_fit_stats %>%
+  rename(
+    AIC_BM = AIC,
+    BIC_BM = BIC,
+    KS_stat_BM = KS_stat,
+    KS_pval_BM = KS_pval,
+    ChiSq_stat_BM = ChiSq_stat,
+    ChiSq_p_BM = ChiSq_pval,
+    AD_stat_BM = AD_stat,
+    AD_pval_BM = AD_pval,
+    PPCC_BM = PPCC
+  )
+
+# === Join on geo_unit ===
+fit_comparison <- inner_join(mle_clean, gev_clean, by = "geo_unit")
+
+# === Clean: remove NA and Inf values from p-values ===
+fit_clean <- fit_comparison %>%
+  filter(
+    is.finite(KS_pval_POT), !is.na(KS_pval_POT),
+    is.finite(KS_pval_BM),  !is.na(KS_pval_BM),
+    is.finite(ChiSq_p_POT), !is.na(ChiSq_p_POT),
+    is.finite(ChiSq_p_BM),  !is.na(ChiSq_p_BM),
+    is.finite(AD_pval_POT), !is.na(AD_pval_POT),
+    is.finite(AD_pval_BM),  !is.na(AD_pval_BM)
+  )
+
+# === Count how many geo_units pass the p-value > 0.05 threshold ===
+gof_summary <- tibble(
+  Method = c("POT", "BM"),
+  KS_pass = c(
+    sum(fit_clean$KS_pval_POT > 0.05),
+    sum(fit_clean$KS_pval_BM > 0.05)
+  ),
+  ChiSq_pass = c(
+    sum(fit_clean$ChiSq_p_POT > 0.05),
+    sum(fit_clean$ChiSq_p_BM > 0.05)
+  ),
+  AD_pass = c(
+    sum(fit_clean$AD_pval_POT > 0.05),
+    sum(fit_clean$AD_pval_BM > 0.05)
+  )
+)
+
+# === Print GOF test summary ===
+cat("---- P-value Test Summary (p > 0.05) ----\n")
+print(gof_summary)
+
+# === Mean AIC, BIC, PPCC comparison ===
+mean_stats <- fit_comparison %>%
+  filter(
+    is.finite(AIC_POT), is.finite(BIC_POT), is.finite(PPCC_POT),
+    is.finite(AIC_BM), is.finite(BIC_BM), is.finite(PPCC_BM)
+  ) %>%
+  summarise(
+    mean_AIC_POT = mean(AIC_POT, na.rm = TRUE),
+    mean_AIC_BM  = mean(AIC_BM, na.rm = TRUE),
+    mean_BIC_POT = mean(BIC_POT, na.rm = TRUE),
+    mean_BIC_BM  = mean(BIC_BM, na.rm = TRUE),
+    mean_PPCC_POT = mean(PPCC_POT, na.rm = TRUE),
+    mean_PPCC_BM  = mean(PPCC_BM, na.rm = TRUE)
+  )
+
+# === Print model comparison ===
+cat("\n---- Mean AIC ----\n")
+print(mean_stats %>% select(mean_AIC_POT, mean_AIC_BM))
+
+cat("\n---- Mean BIC ----\n")
+print(mean_stats %>% select(mean_BIC_POT, mean_BIC_BM))
+
+cat("\n---- Mean PPCC ----\n")
+print(mean_stats %>% select(mean_PPCC_POT, mean_PPCC_BM))
+
+# NEW POT VS BM TEST RESULTS
+# lower AIC/BIC is better
+# higher PPCC is better
+#         KS_pass.     ChiSq_pass.    AD_pass     mean_AIC.    mean_BIC.    mean_PPCC
+# POT     136	         91 	          126	        101          102          0.97
+# BM  	  135	         58 	          131	        91           92           0.95
+
+
+
+```
+## 4.1 Excluding Rows with AD P-Value > 0.05
+
+```{r}
+# just rows with AD > 0.05
+# from 254 to 230.... 
+gev_clean <- gev_clean %>%
+  filter(AD_pval_BM > 0.05) 
+
+
+# just rows with AD > 0.05
+# from 463 to 251 
+pot_mle <- mle_clean %>%
+  filter(AD_pval_POT > 0.05) %>%
+  select(1:8)
+
+# from 540 to 426
+# pot_pwm <- pwm_clean %>%
+#   filter(AD_pval_POT > 0.05) %>%
+#   select(1:8)
+```
+
+# 5 Return Levels at Selected Thresholds Using MLE Method
+## 5.1 Compute Return Levels for Chosen Return Periods; Export (CSV)
+
+turning fitted POT (GPD) models into quantiles (VaR, CVaR) and return levels for each geo_unit
+chosen method: POT
+chosen estimation method: MLE (PWM better but JT wants MLE at the moment)
+
+```{r}
+# create directory to store all inference results
+dir.create("inference_results", showWarnings = FALSE)
+
+# define return periods
+return_periods <- c(2,5,10,15,25,30,50,75,100)
+alpha <- 0.99 # confidence level for VaR/CVaR
+
+# empty list to store all information
+# pot_inference_summary <- vector("list", nrow(pot_pwm))
+pot_inference_summary <- vector("list", nrow(pot_mle))
+
+for (i in seq_len(nrow(pot_mle))) {
+  geo  <- pot_mle$geo_unit[i]
+
+  # riassunti dei casi per quella geo_unit
+  max_inc_rate    <- max(filtered_data$inc_rate[data$geo_unit == geo], na.rm = TRUE)
+  mean_inc_rate   <- mean(filtered_data$inc_rate[data$geo_unit == geo], na.rm = TRUE)
+  median_inc_rate <- median(filtered_data$inc_rate[data$geo_unit == geo], na.rm = TRUE)
+
+  # parametri GPD e tasso di superamento (exceedances/anno)
+  xi <- pot_mle$xi[i]
+  beta <- pot_mle$beta[i]
+  u <- pot_mle$threshold[i]
+  survU <- pot_mle$n_exceedances[i] / pot_mle$n_year[i]   # λ_u (rate), non “probabilità”
+
+  # --- VaR & CVaR a livello alpha (POT) ---
+  # VaR_alpha = u + (β/ξ)[((1-α)/λ_u)^(-ξ) - 1], se ξ != 0
+  # Limite ξ → 0: VaR_alpha = u + β * log(λ_u/(1-α))
+  VaR99 <- tryCatch({
+    if (is.na(xi) || is.na(beta) || is.na(u) || is.na(survU) || survU <= 0) return(NA_real_)
+    if (abs(xi) < 1e-8) {
+      u + beta * log(survU/(1 - alpha))
+    } else {
+      u + (beta/xi) * (((1 - alpha)/survU)^(-xi) - 1)
+    }
+  }, error = function(e) NA_real_)
+
+  # CVaR finita solo se ξ < 1
+  CVar99 <- tryCatch({
+    if (is.na(VaR99) || is.na(xi) || is.na(beta) || is.na(u) || xi >= 1) return(NA_real_)
+    if (abs(xi) < 1e-8) {
+      VaR99 + beta
+    } else {
+      (VaR99 + beta - xi*u) / (1 - xi)
+    }
+  }, error = function(e) NA_real_)
+
+  # --- Return levels T-anni (POT) ---
+  # z_T = u + (β/ξ)[(λ_u T)^ξ - 1],  ξ != 0
+  # z_T (ξ → 0) = u + β * log(λ_u T)
+  return_levels <- tryCatch({
+    if (is.na(xi) || is.na(beta) || is.na(u) || is.na(survU) || survU <= 0) {
+      rep(NA_real_, length(return_periods))
+    } else if (abs(xi) < 1e-8) {
+      u + beta * log(survU * return_periods)
+    } else {
+      u + (beta/xi) * ((survU * return_periods)^xi - 1)
+    }
+  }, error = function(e) rep(NA_real_, length(return_periods)))
+
+  # store everything (una riga per geo)
+  rl_list <- as.list(return_levels)
+  names(rl_list) <- paste0("RL_", return_periods, "yr")
+
+  pot_inference_summary[[i]] <- data.frame(
+    geo_unit = geo,
+    xi = xi,
+    beta = beta,
+    threshold_u = u,
+    Var99 = VaR99,
+    CVar99 = CVar99,
+    survU = survU,
+    max_inc_rate = max_inc_rate,
+    mean_inc_rate = mean_inc_rate,
+    median_inc_rate = median_inc_rate,
+    check.names = FALSE
+  )
+  pot_inference_summary[[i]] <- cbind(pot_inference_summary[[i]],
+                                      as.data.frame(rl_list, check.names = FALSE))
+}
+
+# combine into one dataframe
+pot_inference_df <- dplyr::bind_rows(pot_inference_summary)
+pot_inference_df
+
+# save to csv
+write.csv(pot_inference_df, "inference_results/POT_inference_summary_100y.csv", row.names = FALSE)
+
+```
+
+## 5.2 Plot Return Levels (MLE method) with Mean/Median/Max Reference Lines 
+
+```{r}
+# --- 1) Load the inference summary from CSV ---
+inference_csv <- "inference_results/POT_inference_summary_100y.csv"
+pot_inference_df <- read_csv(inference_csv, show_col_types = FALSE)
+
+# --- 2) Prepare return level data in long format ---
+plot_df <- pot_inference_df %>%
+  select(geo_unit, starts_with("RL_")) %>%
+  pivot_longer(
+    cols = starts_with("RL_"),
+    names_to = "ReturnPeriod",
+    values_to = "ReturnLevel"
+  ) %>%
+  mutate(
+    ReturnPeriod = as.numeric(str_extract(ReturnPeriod, "[0-9]+"))
+  ) %>%
+  filter(!is.na(ReturnLevel), !is.na(ReturnPeriod))
+
+# --- 3) Prepare the summary stats (mean, median, max) for horizontal lines ---
+lines_df <- pot_inference_df %>%
+  select(geo_unit, mean_inc_rate, median_inc_rate, max_inc_rate) %>%
+  pivot_longer(
+    cols = c(mean_inc_rate, median_inc_rate, max_inc_rate),
+    names_to = "stat",
+    values_to = "yintercept"
+  ) %>%
+  filter(!is.na(yintercept))
+
+# # --- 4) Order facets (optional: by median return level) ---
+# facet_order <- plot_df %>%
+#   group_by(geo_unit) %>%
+#   summarize(medRL = median(ReturnLevel, na.rm = TRUE), .groups = "drop") %>%
+#   arrange(desc(medRL)) %>%
+#   pull(geo_unit)
+# 
+# plot_df <- plot_df %>%
+#   mutate(geo_unit = factor(geo_unit, levels = facet_order))
+# 
+# lines_df <- lines_df %>%
+#   mutate(geo_unit = factor(geo_unit, levels = facet_order))
+
+# --- 4) Order facets alphabetically by geo_unit ---
+facet_order <- sort(unique(plot_df$geo_unit))
+
+plot_df  <- plot_df  %>% dplyr::mutate(geo_unit = factor(geo_unit, levels = facet_order))
+lines_df <- lines_df %>% dplyr::mutate(geo_unit = factor(geo_unit, levels = facet_order))
+
+
+# --- 5) Split geo_units into chunks of 25 ---
+unique_geos <- levels(plot_df$geo_unit)
+geo_unit_chunks <- split(unique_geos, ceiling(seq_along(unique_geos) / 25))
+
+# --- 6) Export multi-page PDF with horizontal lines ---
+pdf("inference_results/POT_return_level_plots_25_per_page.pdf", width = 12, height = 10)
+
+for (chunk in geo_unit_chunks) {
+  chunk_df <- plot_df %>% filter(geo_unit %in% chunk)
+  chunk_lines <- lines_df %>% filter(geo_unit %in% chunk)
+
+  p <- ggplot(chunk_df, aes(x = ReturnPeriod, y = ReturnLevel)) +
+    geom_line(color = "steelblue", linewidth = 0.6) +
+    geom_point(color = "darkblue", size = 1.5) +
+    # Horizontal lines for mean, median, and max total cases
+    geom_hline(data = chunk_lines,
+               aes(yintercept = yintercept, color = stat),
+               linetype = "dashed", linewidth = 0.5, inherit.aes = FALSE) +
+    scale_color_manual(
+      values = c(
+        mean_inc_rate = "forestgreen",
+        median_inc_rate = "orange",
+        max_inc_rate = "red"
+      ),
+      labels = c(
+        mean_inc_rate = "Mean Incidence Rate",
+        median_inc_rate = "Median Incidence Rate",
+        max_inc_rate = "Max Incidence Rate"
+      ),
+      name = "Reference lines"
+    ) +
+    scale_x_continuous(breaks = sort(unique(plot_df$ReturnPeriod))) +
+    facet_wrap(~ geo_unit, scales = "free_y", ncol = 5) +
+    labs(
+      title = "Extreme Dengue Incidence Return Levels by Region",
+      subtitle = "Dashed lines = mean, median, and max incidence rates",
+      x = "Return Period (years)",
+      y = "Return Level (incidence per 100,000 population)"
+    ) +
+    theme_minimal(base_size = 9) +
+    theme(
+      panel.grid.minor = element_blank(),
+      strip.text = element_text(face = "bold", size = 8),
+      plot.title = element_text(face = "bold", size = 12),
+      legend.position = "bottom",
+      legend.box = "horizontal"
+    )
+
+  print(p)
+}
+
+dev.off()
+
+message('Saved PDF: inference_results/POT_return_level_plots_25_per_page.pdf')
+
+```
+## 5.3 Plotting Confidence Intervals of Return Levels
+### 5.3.1 Return Level Curves with 95% CIs using Delta Method
+
+```{r}
+# Return levels with 95% CIs using SELECTED thresholds in `pot_mle` 
+
+return_periods <- seq(2, 100, by = 1)
+z <- qnorm(0.975)  # 95% CI
+
+# limit-stable RL + gradient (handles xi ~ 0)
+rl_and_grad <- function(u, xi, beta, m, eps = 1e-6) {
+  if (!all(is.finite(c(u, xi, beta, m))) || beta <= 0 || m <= 0) return(NULL)
+  if (abs(xi) < eps) {
+    rl    <- u + beta * log(m)
+    dxi   <- 0.5 * beta * (log(m))^2
+    dbeta <- log(m)
+  } else {
+    term  <- m^xi
+    rl    <- u + (beta/xi) * (term - 1)
+    dxi   <- -(beta/xi^2) * (term - 1) + (beta/xi) * term * log(m)
+    dbeta <- (term - 1) / xi
+  }
+  list(rl = rl, dxi = dxi, dbeta = dbeta)
+}
+
+plot_rows <- list()
+
+for (i in seq_len(nrow(pot_mle))) {
+  code <- pot_mle$geo_unit[i]
+  u    <- as.numeric(pot_mle$threshold[i])
+  xi   <- as.numeric(pot_mle$xi[i])
+  beta <- as.numeric(pot_mle$beta[i])
+
+  # Pull modeled series (incidence) and compute exceedances at CHOSEN u
+  X <- filtered_data %>%
+       dplyr::filter(geo_unit == code) %>%
+       dplyr::pull(inc_rate)
+  X <- X[is.finite(X)]
+  if (length(X) < 5 || !is.finite(u)) next
+
+  y <- X[X > u] - u
+  n_exc <- length(y); n_blk <- length(X)
+  if (n_exc < 5) next
+  survU <- n_exc / n_blk  # per-year exceedance rate at chosen u
+
+  # Get var-cov for (xi,beta) by refitting MLE at the SAME u (PWM often lacks varcov)
+  vc <- NULL
+  fit_mle <- tryCatch(gpdFit(X, u = u, type = "mle"), error = function(e) NULL)
+  if (!is.null(fit_mle)) {
+    vc <- tryCatch(fit_mle@fit$varcov, error = function(e) NULL)
+  }
+
+  rl_df <- dplyr::tibble()
+  for (T in return_periods) {
+    m <- T * survU
+    g <- rl_and_grad(u, xi, beta, m)
+    if (is.null(g)) next
+
+    rl <- g$rl
+    if (!is.null(vc) && all(is.finite(vc))) {
+      # delta method variance of RL = grad^T * vc * grad
+      grad   <- matrix(c(g$dxi, g$dbeta), nrow = 1)  # 1x2
+      var_rl <- as.numeric(grad %*% vc %*% t(grad))
+      se_rl  <- sqrt(max(var_rl, 0))
+      lower  <- rl - z * se_rl
+      upper  <- rl + z * se_rl
+    } else {
+      lower <- NA_real_; upper <- NA_real_
+    }
+
+    rl_df <- dplyr::bind_rows(rl_df, dplyr::tibble(
+      geo_unit = code,
+      ReturnPeriod = T,
+      ReturnLevel  = rl,
+      LowerCI      = lower,
+      UpperCI      = upper
+    ))
+  }
+
+  plot_rows[[length(plot_rows) + 1]] <- rl_df
+}
+
+# Combine for plotting
+plot_df <- dplyr::bind_rows(plot_rows)
+
+# Historical max (same modeled variable: incidence)
+maxima_df <- filtered_data %>%
+  dplyr::group_by(geo_unit) %>%
+  dplyr::summarise(HistoricalMax = max(inc_rate, na.rm = TRUE), .groups = "drop")
+
+plot_df <- plot_df %>% dplyr::left_join(maxima_df, by = "geo_unit")
+
+# Split into chunks for export
+geo_unit_chunks <- split(unique(plot_df$geo_unit),
+                         ceiling(seq_along(unique(plot_df$geo_unit)) / 25))
+
+# Save plots
+pdf("inference_results/POT_return_level_delta_CI_shaded_SELECTED_thresholds.pdf", width = 12, height = 10)
+for (chunk in geo_unit_chunks) {
+  chunk_df <- plot_df %>% dplyr::filter(geo_unit %in% chunk)
+
+  p <- ggplot(chunk_df, aes(x = ReturnPeriod, y = ReturnLevel)) +
+    geom_line(color = "steelblue", linewidth = 0.7) +
+    geom_ribbon(aes(ymin = LowerCI, ymax = UpperCI), alpha = 0.2, fill = "lightblue") +
+    geom_hline(
+      data = maxima_df %>% dplyr::filter(geo_unit %in% chunk),
+      aes(yintercept = HistoricalMax),
+      color = "red", linetype = "dashed", linewidth = 0.5
+    ) +
+    facet_wrap(~ geo_unit, scales = "free_y", ncol = 5) +
+    labs(
+      title = "POT Return Levels at Selected (MLE) Thresholds with 95% CIs",
+      subtitle = "Point estimates use MLE parameters; CIs approximate via MLE var-cov at same threshold",
+      x = "Return Period (years)", y = "Return Level (per 100,000)"
+    ) +
+    theme_minimal(base_size = 9)
+
+  print(p)
+}
+dev.off()
+
+message("Saved PDF: inference_results/POT_return_level_plots_CI_shaded_SELECTED_thresholds.pdf")
+
+```
+
+### 5.3.2 Return Level Curves with 95% CIs using Bootstrap Method
+
+```{r}
+# Bootstrap RL CIs at SELECTED thresholds 
+set.seed(123)
+
+# --- config ---
+return_periods <- c(2, 5, 10, 20, 50, 75, 100)
+B <- 200
+alpha_level <- 0.95
+
+# Use your selected table + method here
+selected_df <- pot_mle            # <- e.g., PWM-selected thresholds/params
+method_tag  <- "MLE"              # "PWM", "MLE", or "PMLE"
+
+# helper: RL with xi->0 stability
+rl_fun <- function(u, xi, beta, T, survU, eps = 1e-6) {
+  m <- T * survU
+  if (!all(is.finite(c(u, xi, beta, m))) || beta <= 0 || m <= 0) return(NA_real_)
+  if (abs(xi) < eps) u + beta * log(m) else u + (beta/xi) * (m^xi - 1)
+}
+
+plot_list <- list()
+
+for (i in seq_len(nrow(selected_df))) {
+  code <- selected_df$geo_unit[i]
+  u    <- as.numeric(selected_df$threshold[i])
+  xi0  <- as.numeric(selected_df$xi[i])     # point params (from selection)
+  be0  <- as.numeric(selected_df$beta[i])
+
+  # Pull modeled series (incidence) and compute exceedances at the CHOSEN u
+  X <- filtered_data %>%
+       dplyr::filter(geo_unit == code) %>%
+       dplyr::pull(inc_rate)
+  X <- X[is.finite(X)]
+  if (length(X) < 5 || !is.finite(u)) next
+
+  exceed_raw <- X[X > u]                 # raw values > u (not centered)
+  n_exc <- length(exceed_raw); n_blk <- length(X)
+  # if (n_exc < 5) next
+  survU <- n_exc / n_blk                 # exceedance rate at chosen u
+
+  # --- point RLs using SELECTED (xi0, be0) ---
+  rl_orig <- vapply(return_periods, function(T) rl_fun(u, xi0, be0, T, survU), numeric(1))
+
+  # --- bootstrap on exceedances (nonparametric) ---
+  rl_boot_mat <- matrix(NA_real_, nrow = B, ncol = length(return_periods))
+
+  for (b in seq_len(B)) {
+    # resample raw exceedances above u
+    boot_raw <- sample(exceed_raw, size = n_exc, replace = TRUE)
+
+    # refit with the SAME estimator at the SAME threshold u
+    boot_fit <- tryCatch({
+      if (method_tag == "MLE") {
+        gpdFit(boot_raw, u = u, type = "mle")
+      } else if (method_tag == "PWM") {
+        gpdFit(boot_raw, u = u, type = "pwm")
+      } else if (method_tag == "PMLE") {
+        POT::fpot(boot_raw, threshold = u, std.err = FALSE)
+      } else {
+        gpdFit(boot_raw, u = u, type = "mle")
+      }
+    }, error = function(e) NULL)
+    if (is.null(boot_fit)) next
+
+    # extract params
+    if (method_tag %in% c("MLE","PWM")) {
+      xi_b  <- as.numeric(boot_fit@fit$par.ests["xi"])
+      be_b  <- as.numeric(boot_fit@fit$par.ests["beta"])
+    } else { # PMLE
+      xi_b  <- as.numeric(boot_fit$estimate["shape"])
+      be_b  <- as.numeric(boot_fit$estimate["scale"])
+    }
+
+    # compute RLs for this bootstrap
+    rl_b <- vapply(return_periods, function(T) rl_fun(u, xi_b, be_b, T, survU), numeric(1))
+    rl_boot_mat[b, ] <- rl_b
+  }
+
+  # --- CI bounds from bootstrap percentiles ---
+  lower_bounds <- apply(rl_boot_mat, 2, quantile,
+                        probs = (1 - alpha_level)/2, na.rm = TRUE)
+  upper_bounds <- apply(rl_boot_mat, 2, quantile,
+                        probs = 1 - (1 - alpha_level)/2, na.rm = TRUE)
+
+  rl_df <- data.frame(
+    geo_unit     = code,
+    ReturnPeriod = return_periods,
+    ReturnLevel  = rl_orig,
+    LowerCI      = lower_bounds,
+    UpperCI      = upper_bounds
+  )
+
+  plot_list[[length(plot_list) + 1]] <- rl_df
+}
+
+# Combine for plotting
+plot_df <- dplyr::bind_rows(plot_list)
+
+# Historical max (incidence)
+maxima_df <- filtered_data %>%
+  dplyr::group_by(geo_unit) %>%
+  dplyr::summarise(HistoricalMax = max(inc_rate, na.rm = TRUE), .groups = "drop")
+
+plot_df <- dplyr::left_join(plot_df, maxima_df, by = "geo_unit")
+
+# Split into chunks (25 per page) and export
+geo_unit_chunks <- split(unique(plot_df$geo_unit),
+                         ceiling(seq_along(unique(plot_df$geo_unit)) / 25))
+
+pdf("inference_results/POT_return_level_bootstrap_CI_SELECTED_thresholds.pdf", width = 12, height = 10)
+for (chunk in geo_unit_chunks) {
+  chunk_df <- dplyr::filter(plot_df, geo_unit %in% chunk)
+
+  p <- ggplot(chunk_df, aes(x = ReturnPeriod, y = ReturnLevel)) +
+    geom_line(color = "steelblue", linewidth = 0.7) +
+    geom_ribbon(aes(ymin = LowerCI, ymax = UpperCI), alpha = 0.2, fill = "lightblue") +
+    geom_hline(
+      data = dplyr::filter(maxima_df, geo_unit %in% chunk),
+      aes(yintercept = HistoricalMax),
+      color = "red", linetype = "dashed", linewidth = 0.5
+    ) +
+    facet_wrap(~ geo_unit, scales = "free_y", ncol = 5) +
+    labs(
+      title = sprintf("POT Return Levels (%s) with %d× Bootstrap 95%% CIs", method_tag, B),
+      subtitle = "Thresholds and point params from selected table; bootstrap resamples exceedances at chosen u",
+      x = "Return Period (years)", y = "Return Level (per 100,000)"
+    ) +
+    theme_minimal(base_size = 9)
+
+  print(p)
+}
+dev.off()
+message("Saved: inference_results/POT_return_level_bootstrap_CI_SELECTED_thresholds.pdf")
+
+
+```
+
+# 6 Return Levels at Selected Thresholds Using PWM Method (Comparing to MLE)
+## 6.1 Compute Return Levels for Chosen Return Periods using PWM
+
+```{r}
+# create directory
+dir.create("inference_results/MLE_vs_PWM", showWarnings = FALSE)
+
+# same periods you used for MLE
+return_periods <- c(2,5,10,15,25,30,50,75,100)
+
+# stable RL (handles xi -> 0)
+rl_stable <- function(u, xi, beta, m, eps = 1e-8) {
+  if (!all(is.finite(c(u, xi, beta, m))) || beta <= 0 || m <= 0) return(NA_real_)
+  if (abs(xi) < eps) u + beta * log(m) else u + (beta/xi) * (m^xi - 1)
+}
+
+# --- INPUT: your selected MLE table with (geo_unit, threshold, xi, beta)
+selected_mle <- pot_mle   # already in your environment
+
+# --- compute PWM RLs at the SAME u for each geo ---
+pwm_rows <- list()
+
+for (i in seq_len(nrow(selected_mle))) {
+  code <- selected_mle$geo_unit[i]
+  u    <- as.numeric(selected_mle$threshold[i])
+
+  X <- filtered_data %>%
+        filter(geo_unit == code) %>%
+        pull(inc_rate)
+  X <- X[is.finite(X)]
+  if (length(X) < 5 || !is.finite(u)) next
+
+  y <- X[X > u] - u
+  n_exc <- length(y); n_blk <- length(X)
+  # if (n_exc < 5) next
+  survU <- n_exc / n_blk
+
+  # fit PWM at the same u
+  fit_pwm <- tryCatch(gpdFit(X, u = u, type = "pwm"), error = function(e) NULL)
+  if (is.null(fit_pwm)) next
+
+  xi_pwm   <- as.numeric(fit_pwm@fit$par.ests["xi"])
+  beta_pwm <- as.numeric(fit_pwm@fit$par.ests["beta"])
+
+  # RL vector
+  rl_vec <- sapply(return_periods, function(T) rl_stable(u, xi_pwm, beta_pwm, m = T * survU))
+  # optional clamp when xi<0
+  if (is.finite(xi_pwm) && xi_pwm < 0 && is.finite(beta_pwm)) {
+    endpoint <- u - beta_pwm/xi_pwm
+    rl_vec <- pmin(rl_vec, endpoint)
+  }
+
+  out <- tibble(
+    geo_unit = code,
+    method   = "PWM",
+    threshold_u = u,
+    xi = xi_pwm,
+    beta = beta_pwm,
+    survU = survU
+  )
+  for (k in seq_along(return_periods)) {
+    out[[paste0("RL_", return_periods[k], "yr")]] <- rl_vec[k]
+  }
+  pwm_rows[[length(pwm_rows)+1]] <- out
+}
+
+inference_pwm <- bind_rows(pwm_rows)
+write_csv(inference_pwm, "inference_results/MLE_vs_PWM/POT_inference_summary_PWM_100y.csv")
+message("Saved: inference_results/MLE_vs_PWM/POT_inference_summary_PWM_100y.csv")
+```
+
+## 6.2 Plot Return Levels (PWM Method) with Mean/Median/Max Incidence Lines
+
+```{r}
+# --- 1) Load the PWM inference summary from CSV ---
+inference_csv <- "inference_results/MLE_vs_PWM/POT_inference_summary_PWM_100y.csv"
+pwm_inference_df <- readr::read_csv(inference_csv, show_col_types = FALSE)
+
+# --- 2) Prepare return level data in long format ---
+plot_df <- pwm_inference_df %>%
+  dplyr::select(geo_unit, dplyr::starts_with("RL_")) %>%
+  tidyr::pivot_longer(
+    cols = dplyr::starts_with("RL_"),
+    names_to = "ReturnPeriod",
+    values_to = "ReturnLevel"
+  ) %>%
+  dplyr::mutate(
+    # works for "RL_2", "RL_2yr", "RL_100yrs", etc.
+    ReturnPeriod = as.numeric(stringr::str_extract(ReturnPeriod, "[0-9]+"))
+  ) %>%
+  dplyr::filter(is.finite(ReturnLevel), is.finite(ReturnPeriod))
+
+# --- 3) Prepare horizontal lines (mean/median/max incidence) from filtered_data ---
+stopifnot(all(c("geo_unit","inc_rate") %in% names(filtered_data)))
+lines_df <- filtered_data %>%
+  dplyr::filter(.data$geo_unit %in% pwm_inference_df$geo_unit) %>%
+  dplyr::group_by(geo_unit) %>%
+  dplyr::summarise(
+    mean_inc_rate   = mean(inc_rate, na.rm = TRUE),
+    median_inc_rate = median(inc_rate, na.rm = TRUE),
+    max_inc_rate    = max(inc_rate, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  tidyr::pivot_longer(
+    cols = c(mean_inc_rate, median_inc_rate, max_inc_rate),
+    names_to = "stat",
+    values_to = "yintercept"
+  ) %>%
+  dplyr::filter(is.finite(yintercept))
+
+# # --- 4) Order facets (optional: by median return level) ---
+# facet_order <- plot_df %>%
+#   dplyr::group_by(geo_unit) %>%
+#   dplyr::summarise(medRL = median(ReturnLevel, na.rm = TRUE), .groups = "drop") %>%
+#   dplyr::arrange(dplyr::desc(medRL)) %>%
+#   dplyr::pull(geo_unit)
+# 
+# plot_df  <- plot_df  %>% dplyr::mutate(geo_unit = factor(geo_unit, levels = facet_order))
+# lines_df <- lines_df %>% dplyr::mutate(geo_unit = factor(geo_unit, levels = facet_order))
+
+# --- 4) Order facets alphabetically by geo_unit ---
+facet_order <- sort(unique(plot_df$geo_unit))
+
+plot_df  <- plot_df  %>% dplyr::mutate(geo_unit = factor(geo_unit, levels = facet_order))
+lines_df <- lines_df %>% dplyr::mutate(geo_unit = factor(geo_unit, levels = facet_order))
+
+
+# --- 5) Split geo_units into chunks of 25 ---
+unique_geos <- levels(plot_df$geo_unit)
+geo_unit_chunks <- split(unique_geos, ceiling(seq_along(unique_geos) / 25))
+
+# --- 6) Export multi-page PDF with horizontal lines ---
+out_pdf <- "inference_results/MLE_vs_PWM/POT_return_level_plots_PWM_25_per_page.pdf"
+pdf(out_pdf, width = 12, height = 10)
+
+for (chunk in geo_unit_chunks) {
+  chunk_df    <- plot_df  %>% dplyr::filter(geo_unit %in% chunk)
+  chunk_lines <- lines_df %>% dplyr::filter(geo_unit %in% chunk)
+
+  p <- ggplot2::ggplot(chunk_df, ggplot2::aes(x = ReturnPeriod, y = ReturnLevel)) +
+    ggplot2::geom_line(color = "steelblue", linewidth = 0.6) +
+    ggplot2::geom_point(color = "darkblue", size = 1.5) +
+    ggplot2::geom_hline(
+      data = chunk_lines,
+      ggplot2::aes(yintercept = yintercept, color = stat),
+      linetype = "dashed", linewidth = 0.5, inherit.aes = FALSE
+    ) +
+    ggplot2::scale_color_manual(
+      values = c(
+        mean_inc_rate   = "forestgreen",
+        median_inc_rate = "orange",
+        max_inc_rate    = "red"
+      ),
+      labels = c(
+        mean_inc_rate   = "Mean Incidence Rate",
+        median_inc_rate = "Median Incidence Rate",
+        max_inc_rate    = "Max Incidence Rate"
+      ),
+      name = "Reference lines"
+    ) +
+    ggplot2::scale_x_continuous(breaks = sort(unique(plot_df$ReturnPeriod))) +
+    ggplot2::facet_wrap(~ geo_unit, scales = "free_y", ncol = 5) +
+    ggplot2::labs(
+      title = "Extreme Dengue Incidence Return Levels by Region — PWM",
+      subtitle = "Dashed lines = mean, median, and max incidence rates",
+      x = "Return Period (years)",
+      y = "Return Level (incidence per 100,000 population)"
+    ) +
+    ggplot2::theme_minimal(base_size = 9) +
+    ggplot2::theme(
+      panel.grid.minor = ggplot2::element_blank(),
+      strip.text = ggplot2::element_text(face = "bold", size = 8),
+      plot.title = ggplot2::element_text(face = "bold", size = 12),
+      legend.position = "bottom",
+      legend.box = "horizontal"
+    )
+
+  print(p)
+}
+dev.off()
+message("Saved PDF: ", out_pdf)
+```
+
+## 6.3 Join MLE vs PWM return levels and compare (tables + overlay plots)
+
+```{r}
+
+# Load PWM and MLE tables
+mle_csv <- "inference_results/POT_inference_summary_100y.csv"
+pwm_csv <- "inference_results/MLE_vs_PWM/POT_inference_summary_PWM_100y.csv"
+
+inf_mle <- read_csv(mle_csv, show_col_types = FALSE) %>%
+  mutate(method = "MLE")
+inf_pwm <- read_csv(pwm_csv, show_col_types = FALSE) %>%
+  mutate(method = "PWM")
+
+# Long format helper
+to_long <- function(df) {
+  df %>%
+    select(geo_unit, method, starts_with("RL_")) %>%
+    pivot_longer(
+      cols = starts_with("RL_"),
+      names_to = "ReturnPeriod",
+      values_to = "ReturnLevel"
+    ) %>%
+    mutate(
+      # robust extraction: first number found
+      ReturnPeriod = as.numeric(str_extract(ReturnPeriod, "\\d+"))
+    ) %>%
+    filter(is.finite(ReturnLevel), is.finite(ReturnPeriod))
+}
+
+long_mle <- to_long(inf_mle)
+long_pwm <- to_long(inf_pwm)
+
+# Make sure method has fixed ordering for legend/color scale
+long_mle$method <- factor(long_mle$method, levels = c("MLE", "PWM"))
+long_pwm$method <- factor(long_pwm$method, levels = c("MLE", "PWM"))
+
+# Pairwise join & differences (only where both exist)
+cmp <- long_mle %>%
+  inner_join(long_pwm,
+             by = c("geo_unit","ReturnPeriod"),
+             suffix = c("_MLE","_PWM")) %>%
+  mutate(
+    diff_abs = abs(ReturnLevel_PWM - ReturnLevel_MLE),
+    # relative to MLE (pick one convention and state it)
+    diff_rel_pct = 100 * (ReturnLevel_PWM - ReturnLevel_MLE) / pmax(ReturnLevel_MLE, 1e-9)
+  )
+
+write_csv(cmp, "inference_results/MLE_vs_PWM/POT_RL_compare_MLE_vs_PWM_long.csv")
+
+# Per-geo summaries (MAE over T)
+cmp_sum <- cmp %>%
+  group_by(geo_unit) %>%
+  summarise(
+    n_T         = n(),
+    MAE         = mean(abs(diff_abs), na.rm = TRUE),
+    MedAE       = median(abs(diff_abs), na.rm = TRUE),
+    MedRelAE_pct= median(abs(diff_rel_pct), na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(MedAE))
+
+write_csv(cmp_sum, "inference_results/MLE_vs_PWM/POT_RL_compare_summary_by_geo.csv")
+
+# Overlay plots (MLE vs PWM) — 25 facets/page
+
+plot_df <- bind_rows(long_mle, long_pwm)
+
+# Alphabetical facet order so pages are stable
+facet_order <- sort(unique(plot_df$geo_unit))
+plot_df$geo_unit <- factor(plot_df$geo_unit, levels = facet_order)
+
+geo_levels <- levels(plot_df$geo_unit)
+geo_chunks <- split(geo_levels, ceiling(seq_along(geo_levels)/25))
+
+out_pdf <- "inference_results/MLE_vs_PWM/POT_return_levels_MLE_vs_PWM_overlay.pdf"
+pdf(out_pdf, width = 12, height = 10)
+for (chunk in geo_chunks) {
+  p <- ggplot(
+      plot_df %>% filter(geo_unit %in% chunk),
+      aes(ReturnPeriod, ReturnLevel, color = method, group = interaction(method, geo_unit))
+    ) +
+    geom_line(linewidth = 0.8, na.rm = TRUE) +
+    geom_point(size = 1.2, na.rm = TRUE) +
+    facet_wrap(~ geo_unit, scales = "free_y", ncol = 5) +
+    scale_color_manual(
+      values = c(MLE = "#1b9e77", PWM = "#d95f02"),
+      breaks = c("MLE","PWM"),
+      drop = FALSE,            # keep legend even if a facet has only one method
+      name = "Estimator"
+    ) +
+    scale_x_continuous(breaks = sort(unique(plot_df$ReturnPeriod))) +
+    labs(
+      title = "POT Return Levels — MLE vs PWM (same thresholds)",
+      x = "Return period (years)",
+      y = "Return level (per 100,000)"
+    ) +
+    theme_minimal(base_size = 9) +
+    theme(legend.position = "bottom")
+  print(p)
+}
+dev.off()
+message("Saved: ", out_pdf)
+
+```
+# 7 MLE vs PWM
+## 7.1 MLE vs PWM Head-to-Head On The SAME Thresholds From pot_mle
+
+```{r}
+# 7 MLE vs PWM
+## 7.1 MLE vs PWM Head-to-Head On The SAME Thresholds From pot_mle
+
+# ---- inputs ----
+# pot_mle must have: geo_unit, threshold, xi, beta  (these are the MLE params at u)
+selected <- pot_mle %>%
+  dplyr::select(geo_unit, threshold, xi_mle = xi, beta_mle = beta)
+
+# PWM params fitted at the SAME u (from your earlier PWM step)
+pwm_csv <- "inference_results/MLE_vs_PWM/POT_inference_summary_PWM_100y.csv"
+inf_pwm <- readr::read_csv(pwm_csv, show_col_types = FALSE) %>%
+  dplyr::select(geo_unit, xi_pwm = xi, beta_pwm = beta)
+
+# ---- helpers ----
+gpd_logpdf <- function(y, xi, beta, eps=1e-10){
+  if (!is.finite(beta) || beta <= 0) return(NA_real_)
+  if (abs(xi) < eps) {
+    sum(-log(beta) - y/beta)
+  } else {
+    z <- 1 + xi*y/beta
+    if (any(z <= 0)) return(-Inf)
+    sum(-log(beta) - (1/xi + 1)*log(z))
+  }
+}
+gpd_cdf <- function(y, xi, beta, eps=1e-10){
+  if (abs(xi) < eps) 1 - exp(-y/beta) else 1 - (1 + xi*y/beta)^(-1/xi)
+}
+rl_stable <- function(u, xi, beta, m, eps=1e-8){
+  if (!all(is.finite(c(u, xi, beta, m))) || beta<=0 || m<=0) return(NA_real_)
+  if (abs(xi) < eps) u + beta*log(m) else u + (beta/xi)*((m^xi) - 1)
+}
+
+# ---- compare ----
+rows <- list()
+
+for (i in seq_len(nrow(selected))) {
+  code <- selected$geo_unit[i]
+  u    <- selected$threshold[i]
+
+  # parameters
+  xi_m <- selected$xi_mle[i]
+  be_m <- selected$beta_mle[i]
+
+  pwm_row <- inf_pwm %>% dplyr::filter(geo_unit == code)
+  if (nrow(pwm_row) == 0) next
+  xi_p <- pwm_row$xi_pwm[1]
+  be_p <- pwm_row$beta_pwm[1]
+
+  # data + EXCESSES at the SAME u (from the POT series!)
+  X <- filtered_data %>% dplyr::filter(geo_unit == code) %>% dplyr::pull(inc_rate)
+  X <- X[is.finite(X)]
+  if (length(X) < 5 || !is.finite(u)) next
+
+  y <- X[X > u] - u              # excesses
+  n <- length(y); n_blk <- length(X)
+  # if (n < 5) next
+  survU <- n / n_blk
+
+  # log-likelihoods on the same y
+  ll_pwm <- gpd_logpdf(y, xi_p, be_p)
+  ll_mle <- gpd_logpdf(y, xi_m, be_m)
+
+  # AIC/BIC (k=2 parameters)
+  aic_pwm <- -2*ll_pwm + 2*2
+  aic_mle <- -2*ll_mle + 2*2
+  bic_pwm <- -2*ll_pwm + log(n)*2
+  bic_mle <- -2*ll_mle + log(n)*2
+
+  # PITs & uniformity tests (U ~ Uniform if model is correct)
+  U_pwm <- gpd_cdf(y, xi_p, be_p)
+  U_mle <- gpd_cdf(y, xi_m, be_m)
+  ks_p_pwm <- suppressWarnings(stats::ks.test(U_pwm, "punif")$p.value)
+  ks_p_mle <- suppressWarnings(stats::ks.test(U_mle, "punif")$p.value)
+  ad_p_pwm <- tryCatch(goftest::ad.test(U_pwm, null="punif")$p.value, error=function(e) NA_real_)
+  ad_p_mle <- tryCatch(goftest::ad.test(U_mle, null="punif")$p.value, error=function(e) NA_real_)
+
+  # Practical impact: RLs at key T (use same exceedance rate)
+  key_T <- c(10, 50, 100)
+  rl_pwm <- sapply(key_T, function(T) rl_stable(u, xi_p, be_p, m = T*survU))
+  rl_mle <- sapply(key_T, function(T) rl_stable(u, xi_m, be_m, m = T*survU))
+  names(rl_pwm) <- paste0("RL", key_T, "_PWM")
+  names(rl_mle) <- paste0("RL", key_T, "_MLE")
+
+  # winners per criterion
+  win_aic <- ifelse(aic_mle < aic_pwm, "MLE","PWM")
+  win_bic <- ifelse(bic_mle < bic_pwm, "MLE","PWM")
+  win_ks  <- ifelse(ks_p_mle > ks_p_pwm, "MLE","PWM")
+  win_ad  <- ifelse(ad_p_mle > ad_p_pwm, "MLE","PWM")
+
+  # majority vote (BIC > AIC > AD > KS as tie-break)
+  votes <- c(win_bic, win_aic, win_ad, win_ks)
+  winner <- names(sort(table(votes), decreasing = TRUE))[1]
+
+  rows[[length(rows)+1]] <- dplyr::tibble(
+    geo_unit = code, n_exceed = n, survU = survU,
+    aic_pwm, aic_mle, bic_pwm, bic_mle,
+    ks_p_pwm, ks_p_mle, ad_p_pwm, ad_p_mle,
+    win_AIC = win_aic, win_BIC = win_bic, win_KS = win_ks, win_AD = win_ad,
+    winner = winner,
+    !!!as.list(rl_pwm), !!!as.list(rl_mle)
+  )
+}
+
+cmp_tbl <- dplyr::bind_rows(rows)
+
+# save + quick league table
+out_dir <- "inference_results/MLE_vs_PWM"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+readr::write_csv(cmp_tbl, file.path(out_dir, "PWM_vs_MLE_same_thresholds.csv"))
+
+league <- cmp_tbl %>%
+  dplyr::summarize(
+    n_geo = dplyr::n(),
+    MLE_wins = sum(winner == "MLE", na.rm=TRUE),
+    PWM_wins = sum(winner == "PWM", na.rm=TRUE),
+    share_MLE = MLE_wins / n_geo
+  )
+print(league)
+readr::write_csv(league, file.path(out_dir, "PWM_vs_MLE_league_summary.csv"))
+
+```
+
+in every one of the 251 geounits, MLE wins as best. fixed same thresholds and compared on same exceedances.
+- winner was chosen by a majority of four criteria: AIC/BIC, AD p-val, KS p-val (with BIC > AIC > AD > KS as tie break)
+- MLE maximises the likelihood; on the same data it will almost always have a higher log likelihood than PWM; hence lower AIC/BIC
+- doesnt automatically mean it predicts better; but a property of estimator vs those criteria
+
+## 7.2 Overall Comprehensive Apple-to-Apple PWM vs MLE Comparison
+
+```{r}
+# Comprehensive MLE vs PWM comparison on SAME exceedances (thresholds from pot_mle)
+
+# inputs
+# pot_mle must include: geo_unit, threshold, xi, beta  (MLE at u)
+selected_mle <- pot_mle %>%
+  select(geo_unit, threshold, xi_mle = xi, beta_mle = beta)
+
+# # MLE params file (optional; kept for consistency—if duplicate, they'll match)
+# mle_csv <- "inference_results/POT_inference_summary_100y.csv"
+# inf_mle <- read_csv(mle_csv, show_col_types = FALSE) %>%
+#   select(geo_unit, xi_mle = xi, beta_mle = beta)
+
+# PWM params at the SAME thresholds (from your PWM step)
+pwm_csv <- "inference_results/MLE_vs_PWM/POT_inference_summary_PWM_100y.csv"
+inf_pwm <- read_csv(pwm_csv, show_col_types = FALSE) %>%
+  select(geo_unit, xi_pwm = xi, beta_pwm = beta)
+
+# Merge params: start from thresholds + MLE (from pot_mle), then add PWM
+params <- selected_mle %>%
+  # left_join(inf_mle, by = "geo_unit") %>%
+  left_join(inf_pwm, by = "geo_unit")
+
+# --- GPD helpers on excess scale y >= 0 ---
+gpd_logpdf <- function(y, xi, beta, eps=1e-10){
+  if (!is.finite(beta) || beta <= 0) return(NA_real_)
+  if (abs(xi) < eps) {
+    sum(-log(beta) - y/beta)
+  } else {
+    z <- 1 + xi*y/beta
+    if (any(z <= 0)) return(-Inf)
+    sum(-log(beta) - (1/xi + 1)*log(z))
+  }
+}
+gpd_cdf <- function(y, xi, beta, eps=1e-10){
+  if (abs(xi) < eps) 1 - exp(-y/beta) else 1 - (1 + xi*y/beta)^(-1/xi)
+}
+gpd_q <- function(p, xi, beta, eps=1e-10){
+  if (abs(xi) < eps) -beta*log(1 - p) else beta/xi * ((1 - p)^(-xi) - 1)
+}
+
+# Optional: AD/CvM tests (uniform PIT) from goftest; guard if not installed
+.ad_p <- function(u) {
+  if (!requireNamespace("goftest", quietly = TRUE)) return(NA_real_)
+  tryCatch(goftest::ad.test(u, null = "punif")$p.value, error = function(e) NA_real_)
+}
+.cvm_p <- function(u) {
+  if (!requireNamespace("goftest", quietly = TRUE)) return(NA_real_)
+  tryCatch(goftest::cvm.test(u, null = "punif")$p.value, error = function(e) NA_real_)
+}
+
+# --- Compare per geo_unit ---
+rows <- list()
+for (i in seq_len(nrow(params))) {
+  code <- params$geo_unit[i]
+  u    <- params$threshold[i]
+  xi_p <- params$xi_pwm[i];   be_p <- params$beta_pwm[i]
+  xi_m <- params$xi_mle[i];   be_m <- params$beta_mle[i]
+
+  # Guards: need finite params for both methods and finite threshold
+  if (!all(is.finite(c(u, xi_p, be_p, xi_m, be_m))) || be_p <= 0 || be_m <= 0) next
+
+  # POT data: excesses from incidence series at SAME u
+  X <- filtered_data %>% filter(geo_unit == code) %>% pull(inc_rate)
+  X <- X[is.finite(X)]
+  if (length(X) < 5) next
+
+  y <- X[X > u] - u
+  y <- y[is.finite(y)]
+  n <- length(y)
+  # if (n < 5) next
+
+  # Penalized likelihood (k = 2) 
+  ll_pwm <- gpd_logpdf(y, xi_p, be_p)
+  ll_mle <- gpd_logpdf(y, xi_m, be_m)
+  if (!all(is.finite(c(ll_pwm, ll_mle)))) next
+
+  aic_pwm <- -2*ll_pwm + 2*2;     aic_mle <- -2*ll_mle + 2*2
+  bic_pwm <- -2*ll_pwm + log(n)*2; bic_mle <- -2*ll_mle + log(n)*2
+
+  # PIT → Uniform(0,1) calibration 
+  U_pwm <- gpd_cdf(y, xi_p, be_p)
+  U_mle <- gpd_cdf(y, xi_m, be_m)
+  ks_p_pwm <- suppressWarnings(stats::ks.test(U_pwm, "punif")$p.value)
+  ks_p_mle <- suppressWarnings(stats::ks.test(U_mle, "punif")$p.value)
+  ad_p_pwm  <- .ad_p(U_pwm)
+  ad_p_mle  <- .ad_p(U_mle)
+  cvm_p_pwm <- .cvm_p(U_pwm)
+  cvm_p_mle <- .cvm_p(U_mle)
+
+  # PPCC (probability plot correlation coefficient) 
+  y_sorted <- sort(y)
+  ppos     <- ppoints(n)
+  th_pwm   <- tryCatch(gpd_q(ppos, xi_p, be_p), error = function(e) rep(NA_real_, n))
+  th_mle   <- tryCatch(gpd_q(ppos, xi_m, be_m), error = function(e) rep(NA_real_, n))
+  ppcc_pwm <- suppressWarnings(cor(th_pwm, y_sorted, method = "pearson", use = "complete.obs"))
+  ppcc_mle <- suppressWarnings(cor(th_mle, y_sorted, method = "pearson", use = "complete.obs"))
+
+  # Chi-square GOF (equiprobable bins under each model) 
+  K <- max(3, min(10, floor(n/5)))   # ensures expected >= ~5
+  # PWM bins
+  brks_pwm <- c(0, gpd_q(seq(1/K, 1-1/K, by=1/K), xi_p, be_p), Inf)
+  # MLE bins
+  brks_mle <- c(0, gpd_q(seq(1/K, 1-1/K, by=1/K), xi_m, be_m), Inf)
+
+  obs_pwm <- tryCatch(as.numeric(table(cut(y, breaks = brks_pwm, include.lowest = TRUE))), error=function(e) rep(NA_real_, K))
+  obs_mle <- tryCatch(as.numeric(table(cut(y, breaks = brks_mle, include.lowest = TRUE))), error=function(e) rep(NA_real_, K))
+  exp_cnt <- rep(n/K, K)
+  df_adj  <- max(1, K - 1 - 2)
+
+  chi_p_pwm <- if (all(is.finite(obs_pwm))) stats::pchisq(sum((obs_pwm - exp_cnt)^2 / exp_cnt), df = df_adj, lower.tail = FALSE) else NA_real_
+  chi_p_mle <- if (all(is.finite(obs_mle))) stats::pchisq(sum((obs_mle - exp_cnt)^2 / exp_cnt), df = df_adj, lower.tail = FALSE) else NA_real_
+
+  # Winners per metric 
+  win <- function(lhs, rhs, larger_is_better = TRUE) {
+    if (!all(is.finite(c(lhs, rhs)))) return(NA_character_)
+    if (larger_is_better) ifelse(lhs > rhs, "PWM", "MLE") else ifelse(lhs < rhs, "PWM", "MLE")
+  }
+  w_AIC  <- ifelse(aic_mle < aic_pwm, "MLE", "PWM")  # smaller better
+  w_BIC  <- ifelse(bic_mle < bic_pwm, "MLE", "PWM")  # smaller better
+  w_KS   <- win(ks_p_pwm,  ks_p_mle,  larger_is_better = TRUE)
+  w_AD   <- win(ad_p_pwm,  ad_p_mle,  larger_is_better = TRUE)
+  w_CvM  <- win(cvm_p_pwm, cvm_p_mle, larger_is_better = TRUE)
+  w_PPCC <- win(ppcc_pwm,  ppcc_mle,  larger_is_better = TRUE)
+  w_Chi  <- win(chi_p_pwm, chi_p_mle, larger_is_better = TRUE)
+
+  rows[[length(rows)+1]] <- tibble(
+    geo_unit = code, n_exceed = n,
+    aic_pwm, aic_mle, bic_pwm, bic_mle,
+    ks_p_pwm, ks_p_mle, ad_p_pwm, ad_p_mle, cvm_p_pwm, cvm_p_mle,
+    ppcc_pwm, ppcc_mle, chi_p_pwm, chi_p_mle,
+    win_AIC = w_AIC, win_BIC = w_BIC, win_KS = w_KS, win_AD = w_AD,
+    win_CvM = w_CvM, win_PPCC = w_PPCC, win_ChiSq = w_Chi
+  )
+}
+
+comp_all <- dplyr::bind_rows(rows)
+
+# Save detailed table
+out_dir <- "inference_results/MLE_vs_PWM"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+readr::write_csv(comp_all, file.path(out_dir, "MLE_vs_PWM_comprehensive_same_u.csv"))
+
+# League table per metric
+league <- comp_all %>%
+  summarise(
+    n_geo  = n(),
+    MLE_AIC  = sum(win_AIC  == "MLE", na.rm=TRUE),
+    MLE_BIC  = sum(win_BIC  == "MLE", na.rm=TRUE),
+    MLE_KS   = sum(win_KS   == "MLE", na.rm=TRUE),
+    MLE_AD   = sum(win_AD   == "MLE", na.rm=TRUE),
+    MLE_CvM  = sum(win_CvM  == "MLE", na.rm=TRUE),
+    MLE_PPCC = sum(win_PPCC == "MLE", na.rm=TRUE),
+    MLE_Chi  = sum(win_ChiSq== "MLE", na.rm=TRUE)
+  ) %>%
+  mutate(
+    PWM_AIC  = n_geo - MLE_AIC,
+    PWM_BIC  = n_geo - MLE_BIC,
+    PWM_KS   = n_geo - MLE_KS,
+    PWM_AD   = n_geo - MLE_AD,
+    PWM_CvM  = n_geo - MLE_CvM,
+    PWM_PPCC = n_geo - MLE_PPCC,
+    PWM_Chi  = n_geo - MLE_Chi
+  )
+
+print(league)
+readr::write_csv(league, file.path(out_dir, "MLE_vs_PWM_league_summary.csv"))
+```
+
+compared 247 geounits:
+
+- AIC/BIC (fit with complexity penalty)
+=> MLE had lower AIC and BIC in all 247 geounits. with the same data and 2 parameters, MLE maximises the likelihood so penalised criteria almost always prefer it
+
+- Calibration of the tail (PIT -> uniform)
+=> KS: MLE better in 104/247 (~42.1%)
+=> AD: MLE better in 88/247 (~35.6%)
+=> CvM: MLE better in 110/247 (~44.5%)
+implies that GPD CDF under PWM makes the exceedances look closer to uniform more often than MLE; i.e PWM calibrates the tail better in ~55-65% of its units
+
+- PPCC
+MLE_PPCC = 117, PWM_PPCC = 130 (almost a split; MLE ~ 47.4%)
+=> both methods align fairly similar with empirical quantities; PWM ties here
+
+- Chi Sq GOF (equiprobable bins)
+=> MLE = 186 (~75.3%); favours MLE on binned counts
+
+across penalised fit and most calibration metrics, MLE outperforms PWM for majority of geo-units when both are evaluated on the same exceedances. PPCC is the most balanced metric suggesting that the overall shape is similar but MLE still wins slightly more often
+
+PWM outperforms MLE when it comes ot the tail calibration (KS, AD and CVM)
+
+# 8 MAP using Return Levels from MLE
+## 8.1 Saving a dataframe with the return level years 
+```{r}
+# --- Load inference summary from CSV ---
+inference_csv <- "inference_results/POT_inference_summary_100y.csv"
+pot_inference_df <- read_csv(inference_csv, show_col_types = FALSE)
+
+# --- Prepare return levels in long format ---
+plot_df <- pot_inference_df %>%
+  select(geo_unit, max_inc_rate, starts_with("RL_")) %>%
+  pivot_longer(
+    cols = starts_with("RL_"),
+    names_to = "ReturnPeriod",
+    values_to = "ReturnLevel"
+  ) %>%
+  mutate(ReturnPeriod = as.numeric(str_extract(ReturnPeriod, "[0-9]+")))
+
+# --- First exceedance year per geo_unit ---
+first_exceed_df <- plot_df %>%
+  arrange(geo_unit, ReturnPeriod) %>%
+  group_by(geo_unit) %>%
+  filter(ReturnLevel > max_inc_rate) %>%
+  slice_head(n = 1) %>%  
+  ungroup() %>%
+  select(geo_unit, exceed_year = ReturnPeriod) %>%
+  filter(!is.na(exceed_year))   # remove NAs
+
+# --- Geo info: keep exactly one row per geo_unit ---
+geo_info <- data %>%
+  select(geo_unit, country, province) %>%
+  arrange(geo_unit) %>%
+  group_by(geo_unit) %>%
+  slice(1) %>%    # keep first occurrence only
+  ungroup()
+
+# --- Join without duplicates ---
+first_exceed_df <- first_exceed_df %>%
+  left_join(geo_info, by = "geo_unit")
+
+# --- Save ---
+write_csv(first_exceed_df, "inference_results/POT_first_exceedance_year_with_info.csv")
+
+# Preview
+first_exceed_df # 95 geo_units
+```
+
+## 8.2 Generating the Map
+
+```{r}
+# helper to normalize strings (ASCII fold, upper, trim)
+norm <- function(x) trimws(stringi::stri_trans_general(toupper(as.character(x)), "Latin-ASCII"))
+
+# --- read the input table
+in_csv <- "inference_results/POT_first_exceedance_year_with_info.csv"
+df_map <- read_csv(in_csv, show_col_types = FALSE) %>%
+  filter(!is.na(exceed_year))
+
+if (nrow(df_map) == 0) stop("Mapping input is empty. See earlier note about exceedances / units.")
+
+# --- normalize names
+df_map <- df_map %>%
+  mutate(
+    area_norm    = norm(geo_unit),
+    country_norm = norm(country),
+    region_norm  = ifelse(is.na(province) | province == "", NA_character_, norm(province)),
+    is_country   = is.na(region_norm)
+  ) %>%
+  distinct(geo_unit, country_norm, region_norm, exceed_year, is_country, .keep_all = TRUE)
+
+# --- Natural Earth world polygons (Admin-0)
+world <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") |>
+         sf::st_transform(4326)
+
+# build a long “key” table: join on either name_long or name
+world_keyed <- world %>%
+  mutate(
+    name_long_norm = norm(name_long),
+    name_norm      = norm(name)
+  ) %>%
+  select(geometry, name_long_norm, name_norm) %>%
+  tidyr::pivot_longer(c(name_long_norm, name_norm), values_to = "join_key") %>%
+  select(-name) %>%
+  filter(!is.na(join_key) & join_key != "") %>%
+  distinct(join_key, .keep_all = TRUE)
+
+# --- countries layer (admin-0)
+df_countries <- df_map %>%
+  filter(is_country) %>%
+  mutate(prefer_key = if_else(!is.na(country_norm) & country_norm != "", country_norm, area_norm)) %>%
+  distinct(geo_unit, exceed_year, prefer_key)
+
+sf_countries <- world_keyed %>%
+  inner_join(df_countries, by = c("join_key" = "prefer_key")) %>%
+  select(geo_unit, exceed_year, geometry)
+
+# --- regions layer (Admin-1 via GADM) ---
+df_regions <- df_map %>% filter(!is_country)
+sf_regions <- NULL
+
+if (nrow(df_regions) > 0) {
+  # map country names to canonical ones present in NE to pass to geodata::gadm
+  world_names <- world %>%
+    mutate(
+      country_norm = norm(name_long),
+      canonical_country = name_long
+    ) %>%
+    select(country_norm, canonical_country) %>%
+    distinct()
+
+  needed_countries <- df_regions %>%
+    distinct(country_norm) %>%
+    inner_join(world_names, by = "country_norm")
+
+  if (nrow(needed_countries) > 0) {
+    get_admin1 <- function(cname) {
+      g <- suppressMessages(geodata::gadm(country = cname, level = 1, path = tempdir()))
+      sf::st_as_sf(g) %>%
+        mutate(
+          COUNTRY_norm = norm(cname),
+          NAME_1_norm  = norm(.data[["NAME_1"]])
+        ) %>%
+        select(COUNTRY_norm, NAME_1_norm, geometry)
+    }
+    admin1_list <- lapply(needed_countries$canonical_country, get_admin1)
+    admin1_sf <- suppressWarnings(dplyr::bind_rows(admin1_list))
+
+    # join using normalized names
+    sf_regions <- admin1_sf %>%
+      inner_join(df_regions,
+                 by = c("COUNTRY_norm" = "country_norm",
+                        "NAME_1_norm"  = "region_norm")) %>%
+      select(geo_unit, exceed_year, geometry)
+  }
+}
+
+# --- combine layers (if any)
+sf_countries <- if (!is.null(sf_countries) && nrow(sf_countries) > 0) st_transform(sf_countries, 4326) else NULL
+sf_regions   <- if (!is.null(sf_regions)   && nrow(sf_regions)   > 0) st_transform(sf_regions,   4326) else NULL
+
+sf_list <- Filter(Negate(is.null), list(sf_countries, sf_regions))
+if (length(sf_list) == 0) stop("No geometries matched. Check country/province naming in the CSV.")
+
+map_sf <- do.call(rbind, sf_list)
+
+# --- palette and factor
+pal <- c(
+  `2`   = "#7f0000",
+  `5`   = "#b2182b",
+  `10`  = "#d6604d",
+  `15`  = "#f4a582",
+  `25`  = "#fddbc7",
+  `30`  = "#d1e5f0",
+  `50`  = "#92c5de",
+  `75`  = "#4393c3",
+  `100` = "#2166ac"
+)
+
+map_sf <- map_sf %>%
+  mutate(exceed_year = factor(as.character(exceed_year), levels = names(pal)))
+
+
+# make sure CRS matches
+world_ll <- sf::st_transform(world, 4326)
+
+p <- ggplot() +
+  # 1) world outlines (no fill)
+  geom_sf(data = world_ll, fill = NA, color = "black", linewidth = 0.20) +
+  # 2) your data polygons on top
+  geom_sf(data = map_sf, aes(fill = exceed_year), color = "black", linewidth = 0.25) +
+  scale_fill_manual(
+    values = pal,
+    limits = names(pal),
+    breaks = names(pal),
+    drop   = FALSE,
+    name   = "Exceedance\n(return years)"
+  ) +
+  coord_sf(expand = FALSE) +
+  labs(
+    title = "World map by return period exceeding max historical incidence rate",
+    subtitle = "Admin-0 (NE) and Admin-1 (GADM) where available",
+    caption  = basename(in_csv)
+  ) +
+  theme_minimal() +
+  theme(
+    panel.grid.major = element_blank(),
+    legend.position  = "bottom",
+    legend.box       = "horizontal",
+    plot.background  = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  )
+
+print(p)
+ggsave("inference_results/world_map_first_exceedance.png", p, width = 12, height = 7, dpi = 300)
+
+# --- optional crops
+world <- st_transform(world, 4326)
+map_sf <- st_transform(map_sf, 4326)
+
+plot_region_map <- function(xmin, xmax, ymin, ymax, filename, title){
+  bb <- sf::st_as_sfc(sf::st_bbox(c(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax), crs = 4326))
+  world_clip <- suppressWarnings(sf::st_crop(world, bb))
+  data_clip  <- suppressWarnings(sf::st_crop(map_sf, bb))
+
+  p <- ggplot() +
+    geom_sf(data = world_clip, fill = NA, color = "grey50", linewidth = 0.25) +
+    geom_sf(data = data_clip, aes(fill = exceed_year), color = "grey25", linewidth = 0.2) +
+    scale_fill_manual(
+      values = pal,
+      limits = names(pal),   # <- keep all levels in the legend
+      breaks = names(pal),   # <- (optional) enforce order
+      drop   = FALSE,
+      name   = "Exceedance\n(return years)"
+      ) +
+    coord_sf(xlim = c(xmin, xmax), ylim = c(ymin, ymax), expand = FALSE) +
+    labs(title = title, caption = "Data: POT_first_exceedance_year_with_info.csv") +
+    theme_minimal() +
+    theme(
+      panel.grid.major = element_blank(),
+      legend.position  = "bottom",
+      legend.box       = "horizontal",
+      plot.title       = element_text(face = "bold"),
+      plot.background  = element_rect(fill = "white", color = NA),
+      panel.background = element_rect(fill = "white", color = NA)
+    )
+
+  print(p)
+  ggsave(file.path("inference_results", filename), p, width = 10, height = 7, dpi = 300)
+}
+
+# South America
+plot_region_map(-93, -34, -56, 13,  "map_south_america_first_exceedance.png",
+                "South America — Return Period Exceeding Max Historical Incidence")
+
+# Southeast Asia
+plot_region_map(90, 155, -12, 28,   "map_southeast_asia_first_exceedance.png",
+                "Southeast Asia — Return Period Exceeding Max Historical Incidence")
+
+```
+
+## 8.3 MLE Return Level Maps 
+9 Maps; 1 for each return period
+
+```{r}
+# Return-level maps (MLE) — 3 maps per T (world, SA, SEA) 
+
+# paths
+inference_csv <- "inference_results/POT_inference_summary_100y.csv"
+out_dir <- "inference_results/maps_rl_mle"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# helper: normalize names
+norm <- function(x) trimws(stringi::stri_trans_general(toupper(as.character(x)), "Latin-ASCII"))
+
+# ---- 1) Load RLs and pivot long ----
+inf <- read_csv(inference_csv, show_col_types = FALSE)
+
+rl_cols <- c("RL_2yr","RL_5yr","RL_10yr","RL_15yr","RL_25yr","RL_30yr","RL_50yr","RL_75yr","RL_100yr")
+stopifnot(all(rl_cols %in% names(inf)))
+
+rl_long <- inf %>%
+  select(geo_unit, all_of(rl_cols)) %>%
+  pivot_longer(cols = all_of(rl_cols),
+               names_to = "ReturnPeriod", values_to = "ReturnLevel") %>%
+  mutate(ReturnPeriod = as.numeric(str_extract(ReturnPeriod, "[0-9]+")),
+         # Clamp negatives (incidence cannot be < 0)
+         ReturnLevel   = pmax(0, as.numeric(ReturnLevel))) %>%
+  filter(is.finite(ReturnLevel))
+
+# ---- 2) Join geo info (country / province) ----
+geo_source <- if (exists("data")) data else if (exists("filtered_data")) filtered_data else NULL
+if (is.null(geo_source) || !all(c("geo_unit","country") %in% names(geo_source))) {
+  stop("Need a data frame 'data' or 'filtered_data' with at least: geo_unit, country, (optional) province.")
+}
+
+geo_info <- geo_source %>%
+  select(geo_unit, country, province = any_of("province")) %>%
+  arrange(geo_unit) %>%
+  distinct(geo_unit, .keep_all = TRUE)
+
+rl_long <- rl_long %>% left_join(geo_info, by = "geo_unit")
+
+# ---- 3) Build sf polygons from (country/province) ----
+# --- robust: build sf polygons from (country / province) ----------------------
+build_map_sf <- function(df_vals) {
+  df_map <- df_vals %>%
+    dplyr::mutate(
+      area_norm    = norm(geo_unit),
+      country_norm = norm(country),
+      region_norm  = ifelse(is.na(province) | province == "", NA_character_, norm(province)),
+      is_country   = is.na(region_norm)
+    ) %>%
+    dplyr::distinct(geo_unit, ReturnLevel, country_norm, region_norm, is_country, .keep_all = TRUE)
+
+  # Admin-0
+  world <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") %>% sf::st_transform(4326)
+
+  world_keyed <- world %>%
+    dplyr::mutate(name_long_norm = norm(name_long), name_norm = norm(name)) %>%
+    dplyr::select(geometry, name_long_norm, name_norm) %>%
+    tidyr::pivot_longer(c(name_long_norm, name_norm), values_to = "join_key") %>%
+    dplyr::select(-name) %>%
+    dplyr::filter(!is.na(join_key) & join_key != "") %>%
+    dplyr::distinct(join_key, .keep_all = TRUE)
+
+  df_countries <- df_map %>%
+    dplyr::filter(is_country) %>%
+    dplyr::mutate(prefer_key = dplyr::if_else(!is.na(country_norm) & country_norm != "", country_norm, area_norm)) %>%
+    dplyr::distinct(geo_unit, ReturnLevel, prefer_key)
+
+  sf_countries <- world_keyed %>%
+    dplyr::inner_join(df_countries, by = c("join_key" = "prefer_key")) %>%
+    dplyr::select(geo_unit, ReturnLevel, geometry)
+
+  # Admin-1
+  df_regions <- df_map %>% dplyr::filter(!is_country)
+  sf_regions <- NULL
+  if (nrow(df_regions) > 0) {
+    world_names <- world %>%
+      dplyr::mutate(country_norm = norm(name_long), canonical_country = name_long) %>%
+      dplyr::select(country_norm, canonical_country) %>% dplyr::distinct()
+
+    need <- df_regions %>% dplyr::distinct(country_norm) %>% dplyr::inner_join(world_names, by = "country_norm")
+
+    if (nrow(need) > 0) {
+      # safe fetcher: returns NULL on any failure
+      get_admin1 <- function(cname) {
+        out <- tryCatch({
+          g <- suppressMessages(geodata::gadm(country = cname, level = 1, path = "gadm_cache"))
+          if (is.null(g)) return(NULL)
+          s <- tryCatch(sf::st_as_sf(g), error = function(e) NULL)
+          if (is.null(s)) return(NULL)
+          nm1 <- if ("NAME_1" %in% names(s)) "NAME_1" else return(NULL)
+          s %>%
+            dplyr::mutate(COUNTRY_norm = norm(cname), NAME_1_norm = norm(.data[[nm1]])) %>%
+            dplyr::select(COUNTRY_norm, NAME_1_norm, geometry) %>%
+            sf::st_make_valid()
+        }, error = function(e) {
+          message("Skipping Admin-1 for: ", cname, " (", conditionMessage(e), ")")
+          NULL
+        })
+        out
+      }
+
+      admin_list <- lapply(need$canonical_country, get_admin1)
+      admin_list <- Filter(Negate(is.null), admin_list)   # drop failures
+
+      if (length(admin_list) > 0) {
+        admin1_sf <- do.call(rbind, admin_list)
+        sf_regions <- admin1_sf %>%
+          dplyr::inner_join(df_regions,
+                            by = c("COUNTRY_norm" = "country_norm",
+                                   "NAME_1_norm"  = "region_norm")) %>%
+          dplyr::select(geo_unit, ReturnLevel, geometry) %>%
+          sf::st_transform(4326)
+      } else {
+        message("No Admin-1 polygons could be retrieved; continuing with Admin-0 only.")
+      }
+    }
+  }
+
+  sf_countries <- if (!is.null(sf_countries) && nrow(sf_countries) > 0) sf::st_transform(sf_countries, 4326) else NULL
+  sf_list <- Filter(Negate(is.null), list(sf_countries, sf_regions))
+  if (!length(sf_list)) stop("No geometries matched. Check country/province naming.")
+  do.call(rbind, sf_list)
+}
+
+
+# ---- 4) Global color scale (80th pct cap; at least 200) ----
+global_min <- 0
+global_max <- max(quantile(rl_long$ReturnLevel, 0.8, na.rm = TRUE), 200)
+
+scale_fill_rl <- function(lims) {
+  if (requireNamespace("viridisLite", quietly = TRUE)) {
+    ggplot2::scale_fill_gradientn(
+      colors = viridisLite::viridis(256),
+      limits = lims,
+      name   = "Return level\n(incidence per 100,000)"
+    )
+  } else {
+    ggplot2::scale_fill_gradientn(
+      colors = c("#2c7bb6","#abd9e9","#ffffbf","#fdae61","#d7191c"), # blue→yellow→red
+      limits = lims,
+      name   = "Return level\n(incidence per 100,000)"
+    )
+  }
+}
+
+# ---- 5) Plot helper (world / SA / SEA) ----
+plot_three_views <- function(map_sf, title_prefix, out_subdir) {
+  world  <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") %>% st_transform(4326)
+
+  make_plot <- function(sf_world, sf_data, filename, ttl) {
+    p <- ggplot() +
+      geom_sf(data = sf_world, fill = NA, color = "black", linewidth = 0.20) +
+      geom_sf(data = sf_data, aes(fill = ReturnLevel), color = "black", linewidth = 0.20) +
+      scale_fill_rl(c(global_min, global_max)) +
+      coord_sf(expand = FALSE) +
+      labs(
+        title    = ttl,
+        subtitle = "Incidence per 100,000; Admin-0 (NE) + Admin-1 (GADM) where available",
+        caption  = basename(inference_csv)
+      ) +
+      theme_minimal() +
+      theme(
+        panel.grid.major = element_blank(),
+        legend.position  = "bottom",
+        legend.box       = "horizontal",
+        plot.background  = element_rect(fill = "white", color = NA),
+        panel.background = element_rect(fill = "white", color = NA)
+      )
+    ggsave(
+      filename = file.path(out_subdir, filename),
+      plot     = p,              # <- pass the plot explicitly
+      device   = "png",          # <- be explicit about device
+      width    = 12,
+      height   = 7,
+      dpi      = 300
+    )
+
+  }
+
+  dir.create(out_subdir, recursive = TRUE, showWarnings = FALSE)
+
+  # World
+  make_plot(world, map_sf,
+            "world.png",
+            paste0(title_prefix, " — World"))
+
+  # South America crop
+  sa_bb <- st_as_sfc(st_bbox(c(xmin = -93, xmax = -34, ymin = -56, ymax = 13), crs = 4326))
+  make_plot(st_crop(world, sa_bb), st_crop(map_sf, sa_bb),
+            "south_america.png",
+            paste0(title_prefix, " — South America"))
+
+  # Southeast Asia crop
+  sea_bb <- st_as_sfc(st_bbox(c(xmin = 90, xmax = 155, ymin = -12, ymax = 28), crs = 4326))
+  make_plot(st_crop(world, sea_bb), st_crop(map_sf, sea_bb),
+            "southeast_asia.png",
+            paste0(title_prefix, " — Southeast Asia"))
+}
+
+# ---- 6) Make maps for all 9 return periods ----
+for (T_years in c(2,5,10,15,25,30,50,75,100)) {
+  dfT <- rl_long %>%
+    filter(ReturnPeriod == T_years, is.finite(ReturnLevel))
+  if (nrow(dfT) == 0) next
+
+  map_sf <- build_map_sf(dfT)
+  out_subdir <- file.path(out_dir, sprintf("RL_%dyr", T_years))
+  plot_three_views(map_sf, sprintf("Return level (%d-year) — MLE", T_years), out_subdir)
+  message("Saved maps in: ", out_subdir)
+}
+
+```
+
+# 9 MAP using Return Levels from PWM
+## 9.1 Saving a dataframe with the return level years (PWM)
+
+```{r}
+# --- Load PWM inference summary from CSV ---
+inference_csv <- "inference_results/MLE_vs_PWM/POT_inference_summary_PWM_100y.csv"
+pwm_inference_df <- readr::read_csv(inference_csv, show_col_types = FALSE)
+
+# --- Prepare return levels in long format ---
+plot_df <- pwm_inference_df %>%
+  dplyr::select(geo_unit, dplyr::starts_with("RL_")) %>%
+  tidyr::pivot_longer(
+    cols = dplyr::starts_with("RL_"),
+    names_to = "ReturnPeriod",
+    values_to = "ReturnLevel"
+  ) %>%
+  dplyr::mutate(ReturnPeriod = as.numeric(stringr::str_extract(ReturnPeriod, "[0-9]+")))
+
+# --- Get max incidence per geo_unit from your raw series ---
+stopifnot(all(c("geo_unit","inc_rate") %in% names(filtered_data)))
+max_inc <- filtered_data %>%
+  dplyr::group_by(geo_unit) %>%
+  dplyr::summarise(max_inc_rate = max(inc_rate, na.rm = TRUE), .groups = "drop")
+
+plot_df <- plot_df %>% dplyr::left_join(max_inc, by = "geo_unit")
+
+# --- First exceedance year per geo_unit (first RL > historical max) ---
+first_exceed_df <- plot_df %>%
+  dplyr::arrange(geo_unit, ReturnPeriod) %>%
+  dplyr::group_by(geo_unit) %>%
+  dplyr::filter(ReturnLevel > max_inc_rate) %>%
+  dplyr::slice_head(n = 1) %>%
+  dplyr::ungroup() %>%
+  dplyr::select(geo_unit, exceed_year = ReturnPeriod) %>%
+  dplyr::filter(!is.na(exceed_year))
+
+# --- Geo info: keep exactly one row per geo_unit ---
+geo_info <- filtered_data %>%
+  dplyr::select(geo_unit, country, province) %>%
+  dplyr::arrange(geo_unit) %>%
+  dplyr::group_by(geo_unit) %>%
+  dplyr::slice(1) %>%
+  dplyr::ungroup()
+
+# --- Join without duplicates & save ---
+first_exceed_df <- first_exceed_df %>% dplyr::left_join(geo_info, by = "geo_unit")
+
+dir.create("inference_results", showWarnings = FALSE)
+readr::write_csv(first_exceed_df, "inference_results/POT_first_exceedance_year_with_info_PWM.csv")
+
+# Preview
+first_exceed_df
+
+```
+
+## 9.2 Generating the Map (PWM)
+
+```{r}
+# helper to normalize strings (ASCII fold, upper, trim)
+norm <- function(x) trimws(stringi::stri_trans_general(toupper(as.character(x)), "Latin-ASCII"))
+
+# --- read the input table (PWM version) ---
+in_csv <- "inference_results/POT_first_exceedance_year_with_info_PWM.csv"
+df_map <- readr::read_csv(in_csv, show_col_types = FALSE) %>%
+  dplyr::filter(!is.na(exceed_year))
+if (nrow(df_map) == 0) stop("Mapping input is empty. Check PWM RLs vs historical max incidence.")
+
+# --- normalize names ---
+df_map <- df_map %>%
+  dplyr::mutate(
+    area_norm    = norm(geo_unit),
+    country_norm = norm(country),
+    region_norm  = ifelse(is.na(province) | province == "", NA_character_, norm(province)),
+    is_country   = is.na(region_norm)
+  ) %>%
+  dplyr::distinct(geo_unit, country_norm, region_norm, exceed_year, is_country, .keep_all = TRUE)
+
+# --- Natural Earth world polygons (Admin-0)
+world <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") |>
+         sf::st_transform(4326)
+
+# build a long “key” table: join on either name_long or name
+world_keyed <- world %>%
+  dplyr::mutate(
+    name_long_norm = norm(name_long),
+    name_norm      = norm(name)
+  ) %>%
+  dplyr::select(geometry, name_long_norm, name_norm) %>%
+  tidyr::pivot_longer(c(name_long_norm, name_norm), values_to = "join_key") %>%
+  dplyr::select(-name) %>%
+  dplyr::filter(!is.na(join_key) & join_key != "") %>%
+  dplyr::distinct(join_key, .keep_all = TRUE)
+
+# --- countries layer (admin-0)
+df_countries <- df_map %>%
+  dplyr::filter(is_country) %>%
+  dplyr::mutate(prefer_key = dplyr::if_else(!is.na(country_norm) & country_norm != "", country_norm, area_norm)) %>%
+  dplyr::distinct(geo_unit, exceed_year, prefer_key)
+
+sf_countries <- world_keyed %>%
+  dplyr::inner_join(df_countries, by = c("join_key" = "prefer_key")) %>%
+  dplyr::select(geo_unit, exceed_year, geometry)
+
+# --- regions layer (Admin-1 via GADM) ---
+df_regions <- df_map %>% dplyr::filter(!is_country)
+sf_regions <- NULL
+if (nrow(df_regions) > 0) {
+  world_names <- world %>%
+    dplyr::mutate(country_norm = norm(name_long), canonical_country = name_long) %>%
+    dplyr::select(country_norm, canonical_country) %>% dplyr::distinct()
+
+  needed_countries <- df_regions %>% dplyr::distinct(country_norm) %>%
+    dplyr::inner_join(world_names, by = "country_norm")
+
+  if (nrow(needed_countries) > 0) {
+    get_admin1 <- function(cname) {
+      g <- suppressMessages(geodata::gadm(country = cname, level = 1, path = tempdir()))
+      sf::st_as_sf(g) %>%
+        dplyr::mutate(
+          COUNTRY_norm = norm(cname),
+          NAME_1_norm  = norm(.data[["NAME_1"]])
+        ) %>%
+        dplyr::select(COUNTRY_norm, NAME_1_norm, geometry)
+    }
+    admin1_list <- lapply(needed_countries$canonical_country, get_admin1)
+    admin1_sf <- suppressWarnings(dplyr::bind_rows(admin1_list))
+
+    sf_regions <- admin1_sf %>%
+      dplyr::inner_join(df_regions,
+                        by = c("COUNTRY_norm" = "country_norm",
+                               "NAME_1_norm"  = "region_norm")) %>%
+      dplyr::select(geo_unit, exceed_year, geometry)
+  }
+}
+
+# --- combine layers (if any)
+sf_countries <- if (!is.null(sf_countries) && nrow(sf_countries) > 0) sf::st_transform(sf_countries, 4326) else NULL
+sf_regions   <- if (!is.null(sf_regions)   && nrow(sf_regions)   > 0) sf::st_transform(sf_regions,   4326) else NULL
+sf_list <- Filter(Negate(is.null), list(sf_countries, sf_regions))
+if (length(sf_list) == 0) stop("No geometries matched. Check country/province naming in the PWM CSV.")
+map_sf <- do.call(rbind, sf_list)
+
+# --- palette and factor (pin ALL legend levels) ---
+pal <- c(
+  `2`="#7f0000", `5`="#b2182b", `10`="#d6604d", `15`="#f4a582",
+  `25`="#fddbc7", `30`="#d1e5f0", `50`="#92c5de", `75`="#4393c3", `100`="#2166ac"
+)
+lvl <- names(pal)
+map_sf <- map_sf %>% dplyr::mutate(exceed_year = factor(as.character(exceed_year), levels = lvl))
+
+# --- WORLD MAP (with base outlines + white background) ---
+world_ll <- sf::st_transform(world, 4326)
+
+p <- ggplot2::ggplot() +
+  ggplot2::geom_sf(data = world_ll, fill = NA, color = "black", linewidth = 0.20) +
+  ggplot2::geom_sf(data = map_sf, ggplot2::aes(fill = exceed_year), color = "black", linewidth = 0.25) +
+  ggplot2::scale_fill_manual(values = pal, limits = lvl, breaks = lvl, drop = FALSE,
+                             name = "First exceedance\n(return years)") +
+  ggplot2::coord_sf(expand = FALSE) +
+  ggplot2::labs(
+    title = "World map by first return period exceeding max historical incidence rate — PWM",
+    subtitle = "Admin-0 (NE) and Admin-1 (GADM) where available",
+    caption  = basename(in_csv)
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    panel.grid.major = ggplot2::element_blank(),
+    legend.position  = "bottom",
+    legend.box       = "horizontal",
+    plot.background  = ggplot2::element_rect(fill = "white", color = NA),
+    panel.background = ggplot2::element_rect(fill = "white", color = NA)
+  )
+
+print(p)
+dir.create("inference_results", showWarnings = FALSE)
+ggplot2::ggsave("inference_results/world_map_first_exceedance_PWM.png", p, width = 12, height = 7, dpi = 300)
+
+# --- optional crops (already had outlines; switch borders to black + white bg) ---
+world <- sf::st_transform(world, 4326)
+map_sf <- sf::st_transform(map_sf, 4326)
+
+plot_region_map <- function(xmin, xmax, ymin, ymax, filename, title){
+  bb <- sf::st_as_sfc(sf::st_bbox(c(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax), crs = 4326))
+  world_clip <- suppressWarnings(sf::st_crop(world, bb))
+  data_clip  <- suppressWarnings(sf::st_crop(map_sf, bb))
+
+  p <- ggplot2::ggplot() +
+    ggplot2::geom_sf(data = world_clip, fill = NA, color = "black", linewidth = 0.25) +
+    ggplot2::geom_sf(data = data_clip, ggplot2::aes(fill = exceed_year), color = "black", linewidth = 0.25) +
+    ggplot2::scale_fill_manual(values = pal, limits = lvl, breaks = lvl, drop = FALSE,
+                               name = "First exceedance\n(return years)") +
+    ggplot2::coord_sf(xlim = c(xmin, xmax), ylim = c(ymin, ymax), expand = FALSE) +
+    ggplot2::labs(title = title, caption = basename(in_csv)) +
+    ggplot2::theme_minimal() +
+    ggplot2::theme(
+      panel.grid.major = ggplot2::element_blank(),
+      legend.position  = "bottom",
+      legend.box       = "horizontal",
+      plot.title       = ggplot2::element_text(face = "bold"),
+      plot.background  = ggplot2::element_rect(fill = "white", color = NA),
+      panel.background = ggplot2::element_rect(fill = "white", color = NA)
+    )
+  print(p)
+  ggplot2::ggsave(file.path("inference_results", filename), p, width = 10, height = 7, dpi = 300)
+}
+
+# South America
+plot_region_map(-93, -34, -56, 13,
+  "map_south_america_first_exceedance_PWM.png",
+  "South America — First Return Period Exceeding Max Historical Incidence Rate (PWM)")
+
+# Southeast Asia
+plot_region_map(90, 155, -12, 28,
+  "map_southeast_asia_first_exceedance_PWM.png",
+  "Southeast Asia — First Return Period Exceeding Max Historical Incidence Rate (PWM)")
+
+```
+
+# 10 JT's POT window plots
+code taken from Viola on WhatsApp 20 August 12.40pm
+
+```{r}
+# --- Minimal 3-panel per geo_unit: incidence + xi + beta ----------------------
+
+# 
+# if (!requireNamespace("evir", quietly = TRUE)) stop("Please install 'evir'")
+# if (!requireNamespace("patchwork", quietly = TRUE)) stop("Please install 'patchwork'")
+library(patchwork)
+
+# Use ONE threshold per geo_unit from pot_mle (if multiple rows exist, take the one with most exceedances)
+thr_lookup <- pot_mle %>%
+  arrange(desc(n_exceedances)) %>%
+  group_by(geo_unit) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(geo_unit, threshold)
+
+# Build cases_df: time series + threshold column
+cases_df <- filtered_data %>%
+  mutate(date = as.Date(date)) %>%
+  filter(date >= as.Date("2010-01-01"), date <= as.Date("2023-12-31")) %>%  # your analysis window
+  select(geo_unit, date, inc_rate) %>%
+  left_join(thr_lookup, by = "geo_unit") %>%
+  rename(threshold = threshold) %>%
+  arrange(geo_unit, date)
+
+# Optional: drop units with no threshold
+cases_df <- cases_df %>% filter(is.finite(threshold))
+
+# ================== Semester fits (xi, beta) & 3-panel plots ==================
+
+# Fixed x-axis window for all plots
+X_MIN   <- 2010
+X_MAX   <- 2024
+X_TICKS <- X_MIN:X_MAX
+X_MIN_DATE <- ymd(paste0(X_MIN, "-01-01"))
+X_MAX_DATE <- ymd(paste0(X_MAX, "-12-31"))
+X_BREAK_D  <- ymd(paste0(X_TICKS, "-01-01"))
+
+# GPD fit helper on a block
+fit_gpd_group <- function(x, u, min_exceed = 1L) {
+  if (!is.finite(u)) return(c(xi = NA_real_, beta = NA_real_, n_exc = 0L))
+  x <- x[is.finite(x)]
+  exc <- x[x > u]; k <- length(exc)
+  if (k < min_exceed) return(c(xi = NA_real_, beta = NA_real_, n_exc = k))
+  fit <- tryCatch(evir::gpd(x, u), error = function(e) NULL)
+  if (is.null(fit) || any(!is.finite(fit$par.ests))) return(c(xi = NA_real_, beta = NA_real_, n_exc = k))
+  c(xi = unname(fit$par.ests["xi"]), beta = unname(fit$par.ests["beta"]), n_exc = k)
+}
+
+# Compute semester-wise estimates per geo_unit
+res_sem <- cases_df %>%
+  mutate(
+    year     = year(date),
+    semester = if_else(month(date) <= 6, 1L, 2L)
+  ) %>%
+  group_by(geo_unit, year, semester) %>%
+  summarise(
+    thr  = { tv <- unique(na.omit(threshold)); if (length(tv)) tv[1] else NA_real_ },
+    est  = list(fit_gpd_group(inc_rate, thr, min_exceed = 0L)), # TRY 0 OR 1; USED TO BE 3
+    .groups = "drop"
+  ) %>%
+  mutate(
+    xi    = sapply(est, `[[`, "xi"),
+    beta  = sapply(est, `[[`, "beta"),
+    n_exc = sapply(est, `[[`, "n_exc"),
+    x_sem = year + ifelse(semester == 1L, 0.25, 0.75)
+  ) %>%
+  select(-est)
+
+# ---------- plotting helpers ----------
+plot_incidence <- function(d, unit) {
+  thr_u <- unique(na.omit(d$threshold))
+  ggplot(d, aes(date, inc_rate)) +
+    geom_area(fill = "steelblue", alpha = 0.35) +
+    { if (length(thr_u) == 1)
+        geom_hline(yintercept = thr_u[1], colour = "firebrick", linetype = "dashed", linewidth = 0.8)
+      else
+        geom_line(aes(y = threshold), colour = "firebrick", linetype = "dashed", linewidth = 0.8, na.rm = TRUE)
+    } +
+    scale_x_date(limits = c(X_MIN_DATE, X_MAX_DATE),
+                 breaks = X_BREAK_D, labels = X_TICKS) +
+    labs(title = paste("Incidence —", unit), x = NULL, y = "Incidence rate") +
+    theme_minimal(base_size = 13) +
+    theme(panel.grid.minor = element_blank(), plot.title = element_text(face = "bold"))
+}
+
+plot_param <- function(df_sem, unit, ycol = c("xi","beta")) {
+  ycol <- match.arg(ycol)
+  ylab <- if (ycol == "xi") expression(xi) else expression(beta)
+  dd   <- df_sem %>% filter(geo_unit == unit) %>% arrange(year, semester)
+  if (nrow(dd) == 0 || all(is.na(dd[[ycol]]))) {
+    ggplot() +
+      geom_blank() +
+      scale_x_continuous(limits = c(X_MIN, X_MAX), breaks = X_TICKS, labels = X_TICKS) +
+      labs(x = NULL, y = ylab) +
+      theme_minimal(base_size = 13) +
+      theme(panel.grid.minor = element_blank(),
+            axis.text.y = element_blank(), axis.ticks.y = element_blank())
+  } else {
+    ggplot(dd, aes(x_sem, .data[[ycol]])) +
+      geom_line(na.rm = TRUE) +
+      geom_point(na.rm = TRUE) +
+      scale_x_continuous(limits = c(X_MIN, X_MAX), breaks = X_TICKS, labels = X_TICKS) +
+      labs(x = NULL, y = ylab) +
+      theme_minimal(base_size = 13) +
+      theme(panel.grid.minor = element_blank())
+  }
+}
+
+# ---------- export multipage PDF ----------
+out_pdf <- "incidence_xi_beta_by_geounit.pdf"
+geo     <- sort(unique(cases_df$geo_unit))
+
+pdf(out_pdf, width = 11, height = 10)
+for (g in geo) {
+  dsub <- dplyr::filter(cases_df, geo_unit == g)
+  if (nrow(dsub) == 0) next
+  p1 <- plot_incidence(dsub, g)
+  p2 <- plot_param(res_sem, g, "xi")
+  p3 <- plot_param(res_sem, g, "beta")
+  print(p1 / p2 / p3)
+}
+dev.off()
+cat("Saved:", out_pdf, "\n")
+
+```
