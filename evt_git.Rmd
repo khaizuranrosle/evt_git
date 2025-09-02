@@ -13,18 +13,14 @@ output: html_document
 rm(list = ls())
 library(gnFit)
 library(tidyverse)
-library(lubridate)
 library(fExtremes)
 library(evd)
 library(evir)
 library(gridExtra)
-library(purrr)
 library(POT)
-library(readr)
 library(tseries)     # runs.test
 library(lmtest)      # dwtest
 library(forecast)    # Box.test 
-library(stringr)
 library(stringi)
 library(sf)
 library(rnaturalearth)
@@ -32,6 +28,8 @@ library(geodata)
 library(fExtremes)
 library(goftest)
 library(zoo)
+library(patchwork)
+library(RColorBrewer)
 ```
 
 ```{r}
@@ -1564,6 +1562,174 @@ pot_mle <- mle_clean %>%
 ```
 
 # 5 Return Levels at Selected Thresholds Using MLE Method
+# << START OF VIOLA REQUEST: MAP OF THRESHOLDS OF INCIDENCE RATES >>
+
+```{r}
+# df that contains our chosen thresholds which pass IID test
+length(pot_mle$geo_unit) # 251 geo units with thresholds that we will be plotting
+
+out_dir <- "inference_results/maps_thresholds"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# name normalizer
+norm <- function(x) trimws(stringi::stri_trans_general(toupper(as.character(x)), "Latin-ASCII"))
+
+# 1) Build (geo_unit, country/province, threshold) 
+stopifnot(exists("pot_mle"), "geo_unit" %in% names(pot_mle), "threshold" %in% names(pot_mle))
+
+geo_source <- if (exists("filtered_data")) filtered_data else if (exists("data")) data else NULL
+if (is.null(geo_source) || !all(c("geo_unit","country") %in% names(geo_source))) {
+  stop("Need 'filtered_data' or 'data' with columns: geo_unit, country, (optional) province.")
+}
+
+geo_info <- geo_source %>%
+  select(geo_unit, country, province = dplyr::any_of("province")) %>%
+  distinct(geo_unit, .keep_all = TRUE)
+
+thr_df <- pot_mle %>%
+  select(geo_unit, threshold) %>%
+  left_join(geo_info, by = "geo_unit") %>%
+  filter(is.finite(threshold))
+
+# 2) Build sf polygons (Admin-0 + Admin-1) 
+build_map_sf <- function(df_vals) {
+  df_map <- df_vals %>%
+    mutate(
+      area_norm    = norm(geo_unit),
+      country_norm = norm(country),
+      region_norm  = ifelse(is.na(province) | province == "", NA_character_, norm(province)),
+      is_country   = is.na(region_norm)
+    ) %>%
+    distinct(geo_unit, threshold, country_norm, region_norm, is_country, .keep_all = TRUE)
+
+  # Admin-0
+  world <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") %>% sf::st_transform(4326)
+
+  world_keyed <- world %>%
+    mutate(name_long_norm = norm(name_long), name_norm = norm(name)) %>%
+    select(geometry, name_long_norm, name_norm) %>%
+    pivot_longer(c(name_long_norm, name_norm), values_to = "join_key") %>%
+    filter(!is.na(join_key) & join_key != "") %>%
+    distinct(join_key, .keep_all = TRUE)
+
+  df_countries <- df_map %>%
+    filter(is_country) %>%
+    mutate(prefer_key = if_else(!is.na(country_norm) & country_norm != "", country_norm, area_norm)) %>%
+    distinct(geo_unit, threshold, prefer_key)
+
+  sf_countries <- world_keyed %>%
+    inner_join(df_countries, by = c("join_key" = "prefer_key")) %>%
+    select(geo_unit, threshold, geometry)
+
+  # Admin-1 via GADM (robust)
+  df_regions <- df_map %>% filter(!is_country)
+  sf_regions <- NULL
+  if (nrow(df_regions) > 0) {
+    world_names <- world %>%
+      mutate(country_norm = norm(name_long), canonical_country = name_long) %>%
+      select(country_norm, canonical_country) %>%
+      distinct()
+
+    need <- df_regions %>% distinct(country_norm) %>% inner_join(world_names, by = "country_norm")
+    if (nrow(need) > 0) {
+      dir.create("gadm_cache", showWarnings = FALSE)
+      get_admin1 <- function(cname) {
+        tryCatch({
+          g <- suppressMessages(geodata::gadm(country = cname, level = 1, path = "gadm_cache"))
+          s <- tryCatch(sf::st_as_sf(g), error = function(e) NULL)
+          if (is.null(s)) return(NULL)
+          nm1 <- dplyr::case_when(
+            "NAME_1"    %in% names(s) ~ "NAME_1",
+            "NAME_1_EN" %in% names(s) ~ "NAME_1_EN",
+            TRUE ~ NA_character_
+          )
+          if (is.na(nm1)) return(NULL)
+          s %>%
+            mutate(COUNTRY_norm = norm(cname), NAME_1_norm = norm(.data[[nm1]])) %>%
+            select(COUNTRY_norm, NAME_1_norm, geometry) %>%
+            sf::st_make_valid()
+        }, error = function(e) { message("Skip Admin-1 for ", cname, ": ", conditionMessage(e)); NULL })
+      }
+      admin_list <- Filter(Negate(is.null), lapply(need$canonical_country, get_admin1))
+      if (length(admin_list) > 0) {
+        admin1_sf <- do.call(rbind, admin_list)
+        sf_regions <- admin1_sf %>%
+          inner_join(df_regions,
+                     by = c("COUNTRY_norm" = "country_norm",
+                            "NAME_1_norm"  = "region_norm")) %>%
+          select(geo_unit, threshold, geometry) %>%
+          st_transform(4326)
+      }
+    }
+  }
+
+  sf_countries <- if (!is.null(sf_countries) && nrow(sf_countries) > 0) st_transform(sf_countries, 4326) else NULL
+  sf_list <- Filter(Negate(is.null), list(sf_countries, sf_regions))
+  if (!length(sf_list)) stop("No geometries matched. Check country/province naming.")
+  do.call(rbind, sf_list)
+}
+
+map_sf <- build_map_sf(thr_df)
+
+# 3) Color scale & legend 
+global_min <- 0
+# global_max <- max(quantile(map_sf$threshold, 0.99, na.rm = TRUE), 50)
+global_max <- max(map_sf$threshold)
+
+greens_to_reds <- rev(brewer.pal(9, "RdYlGn"))  # green low → red high
+
+scale_fill_thr <- function(lims) {
+  scale_fill_gradientn(
+    colors = greens_to_reds,
+    limits = lims,
+    name   = "Threshold u\n(incidence per 100,000)"
+  )
+}
+
+# 4) Plot helper (World / South America / Southeast Asia) 
+plot_three_views <- function(sf_data, title_prefix, out_subdir) {
+  world <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") %>% st_transform(4326)
+
+  make_plot <- function(sf_world, sf_clip, filename, ttl) {
+    p <- ggplot() +
+      geom_sf(data = sf_world, fill = NA, color = "black", linewidth = 0.20) +
+      geom_sf(data = sf_clip,  aes(fill = threshold), color = "black", linewidth = 0.20) +
+      scale_fill_thr(c(global_min, global_max)) +
+      coord_sf(expand = FALSE) +
+      labs(title = ttl,
+           subtitle = "Incidence per 100,000; Admin-0 (NE) + Admin-1 (GADM) where available") +
+      theme_minimal() +
+      theme(panel.grid.major = element_blank(),
+            legend.position  = "bottom",
+            legend.box       = "horizontal",
+            plot.background  = element_rect(fill = "white", color = NA),
+            panel.background = element_rect(fill = "white", color = NA))
+    ggsave(file.path(out_subdir, filename), p, width = 12, height = 7, dpi = 300)
+  }
+
+  dir.create(out_subdir, recursive = TRUE, showWarnings = FALSE)
+
+  # World
+  make_plot(world, map_sf, "thresholds_world.png", paste0(title_prefix, " — World"))
+
+  # South America
+  sa_bb  <- st_as_sfc(st_bbox(c(xmin = -93, xmax = -34, ymin = -56, ymax = 13), crs = 4326))
+  make_plot(st_crop(world, sa_bb), st_crop(map_sf, sa_bb),
+            "thresholds_south_america.png", paste0(title_prefix, " — South America"))
+
+  # Southeast Asia
+  sea_bb <- st_as_sfc(st_bbox(c(xmin = 90, xmax = 155, ymin = -12, ymax = 28), crs = 4326))
+  make_plot(st_crop(world, sea_bb), st_crop(map_sf, sea_bb),
+            "thresholds_southeast_asia.png", paste0(title_prefix, " — Southeast Asia"))
+}
+
+# 5) Draw & save 
+plot_three_views(map_sf, "Threshold (POT, u)", out_dir)
+message("Saved threshold maps in: ", out_dir)
+
+```
+
+# << END OF VIOLA REQUEST >>
 ## 5.1 Compute Return Levels for Chosen Return Periods; Export (CSV)
 
 turning fitted POT (GPD) models into quantiles (VaR, CVaR) and return levels for each geo_unit
@@ -2738,44 +2904,74 @@ sf_countries <- world_keyed %>%
   select(geo_unit, exceed_year, geometry)
 
 # --- regions layer (Admin-1 via GADM) ---
-df_regions <- df_map %>% filter(!is_country)
+df_regions <- df_map %>% dplyr::filter(!is_country)
 sf_regions <- NULL
 
 if (nrow(df_regions) > 0) {
   # map country names to canonical ones present in NE to pass to geodata::gadm
   world_names <- world %>%
-    mutate(
-      country_norm = norm(name_long),
+    dplyr::mutate(
+      country_norm      = norm(name_long),
       canonical_country = name_long
     ) %>%
-    select(country_norm, canonical_country) %>%
-    distinct()
+    dplyr::select(country_norm, canonical_country) %>%
+    dplyr::distinct()
 
   needed_countries <- df_regions %>%
-    distinct(country_norm) %>%
-    inner_join(world_names, by = "country_norm")
+    dplyr::distinct(country_norm) %>%
+    dplyr::inner_join(world_names, by = "country_norm")
 
   if (nrow(needed_countries) > 0) {
-    get_admin1 <- function(cname) {
-      g <- suppressMessages(geodata::gadm(country = cname, level = 1, path = tempdir()))
-      sf::st_as_sf(g) %>%
-        mutate(
-          COUNTRY_norm = norm(cname),
-          NAME_1_norm  = norm(.data[["NAME_1"]])
-        ) %>%
-        select(COUNTRY_norm, NAME_1_norm, geometry)
-    }
-    admin1_list <- lapply(needed_countries$canonical_country, get_admin1)
-    admin1_sf <- suppressWarnings(dplyr::bind_rows(admin1_list))
 
-    # join using normalized names
-    sf_regions <- admin1_sf %>%
-      inner_join(df_regions,
-                 by = c("COUNTRY_norm" = "country_norm",
-                        "NAME_1_norm"  = "region_norm")) %>%
-      select(geo_unit, exceed_year, geometry)
+    dir.create("gadm_cache", showWarnings = FALSE)
+
+    get_admin1 <- function(cname) {
+      tryCatch({
+        g <- suppressMessages(geodata::gadm(country = cname, level = 1, path = "gadm_cache"))
+        if (is.null(g)) return(NULL)  # failed download or missing
+        s <- tryCatch(sf::st_as_sf(g), error = function(e) NULL)
+        if (is.null(s)) return(NULL)
+
+        # Find a usable admin-1 name column
+        nm1 <- dplyr::case_when(
+          "NAME_1"    %in% names(s) ~ "NAME_1",
+          "NAME_1_EN" %in% names(s) ~ "NAME_1_EN",
+          TRUE                        ~ NA_character_
+        )
+        if (is.na(nm1)) return(NULL)
+
+        s %>%
+          dplyr::mutate(
+            COUNTRY_norm = norm(cname),
+            NAME_1_norm  = norm(.data[[nm1]])
+          ) %>%
+          dplyr::select(COUNTRY_norm, NAME_1_norm, geometry) %>%
+          sf::st_make_valid()
+      }, error = function(e) {
+        message("Skipping Admin-1 for: ", cname, " — ", conditionMessage(e))
+        NULL
+      })
+    }
+
+    admin_list <- lapply(needed_countries$canonical_country, get_admin1)
+    admin_list <- Filter(Negate(is.null), admin_list)  # drop NULLs
+
+    if (length(admin_list) > 0) {
+      admin1_sf <- do.call(rbind, admin_list)
+      sf_regions <- admin1_sf %>%
+        dplyr::inner_join(
+          df_regions,
+          by = c("COUNTRY_norm" = "country_norm",
+                 "NAME_1_norm"  = "region_norm")
+        ) %>%
+        dplyr::select(geo_unit, exceed_year, geometry) %>%
+        sf::st_transform(4326)
+    } else {
+      message("No Admin-1 polygons retrieved — continuing with Admin-0 only.")
+    }
   }
 }
+
 
 # --- combine layers (if any)
 sf_countries <- if (!is.null(sf_countries) && nrow(sf_countries) > 0) st_transform(sf_countries, 4326) else NULL
@@ -3101,217 +3297,217 @@ for (T_years in c(2,5,10,15,25,30,50,75,100)) {
 ## 9.1 Saving a dataframe with the return level years (PWM)
 
 ```{r}
-# --- Load PWM inference summary from CSV ---
-inference_csv <- "inference_results/MLE_vs_PWM/POT_inference_summary_PWM_100y.csv"
-pwm_inference_df <- readr::read_csv(inference_csv, show_col_types = FALSE)
-
-# --- Prepare return levels in long format ---
-plot_df <- pwm_inference_df %>%
-  dplyr::select(geo_unit, dplyr::starts_with("RL_")) %>%
-  tidyr::pivot_longer(
-    cols = dplyr::starts_with("RL_"),
-    names_to = "ReturnPeriod",
-    values_to = "ReturnLevel"
-  ) %>%
-  dplyr::mutate(ReturnPeriod = as.numeric(stringr::str_extract(ReturnPeriod, "[0-9]+")))
-
-# --- Get max incidence per geo_unit from your raw series ---
-stopifnot(all(c("geo_unit","inc_rate") %in% names(filtered_data)))
-max_inc <- filtered_data %>%
-  dplyr::group_by(geo_unit) %>%
-  dplyr::summarise(max_inc_rate = max(inc_rate, na.rm = TRUE), .groups = "drop")
-
-plot_df <- plot_df %>% dplyr::left_join(max_inc, by = "geo_unit")
-
-# --- First exceedance year per geo_unit (first RL > historical max) ---
-first_exceed_df <- plot_df %>%
-  dplyr::arrange(geo_unit, ReturnPeriod) %>%
-  dplyr::group_by(geo_unit) %>%
-  dplyr::filter(ReturnLevel > max_inc_rate) %>%
-  dplyr::slice_head(n = 1) %>%
-  dplyr::ungroup() %>%
-  dplyr::select(geo_unit, exceed_year = ReturnPeriod) %>%
-  dplyr::filter(!is.na(exceed_year))
-
-# --- Geo info: keep exactly one row per geo_unit ---
-geo_info <- filtered_data %>%
-  dplyr::select(geo_unit, country, province) %>%
-  dplyr::arrange(geo_unit) %>%
-  dplyr::group_by(geo_unit) %>%
-  dplyr::slice(1) %>%
-  dplyr::ungroup()
-
-# --- Join without duplicates & save ---
-first_exceed_df <- first_exceed_df %>% dplyr::left_join(geo_info, by = "geo_unit")
-
-dir.create("inference_results", showWarnings = FALSE)
-readr::write_csv(first_exceed_df, "inference_results/POT_first_exceedance_year_with_info_PWM.csv")
-
-# Preview
-first_exceed_df
+# # --- Load PWM inference summary from CSV ---
+# inference_csv <- "inference_results/MLE_vs_PWM/POT_inference_summary_PWM_100y.csv"
+# pwm_inference_df <- readr::read_csv(inference_csv, show_col_types = FALSE)
+# 
+# # --- Prepare return levels in long format ---
+# plot_df <- pwm_inference_df %>%
+#   dplyr::select(geo_unit, dplyr::starts_with("RL_")) %>%
+#   tidyr::pivot_longer(
+#     cols = dplyr::starts_with("RL_"),
+#     names_to = "ReturnPeriod",
+#     values_to = "ReturnLevel"
+#   ) %>%
+#   dplyr::mutate(ReturnPeriod = as.numeric(stringr::str_extract(ReturnPeriod, "[0-9]+")))
+# 
+# # --- Get max incidence per geo_unit from your raw series ---
+# stopifnot(all(c("geo_unit","inc_rate") %in% names(filtered_data)))
+# max_inc <- filtered_data %>%
+#   dplyr::group_by(geo_unit) %>%
+#   dplyr::summarise(max_inc_rate = max(inc_rate, na.rm = TRUE), .groups = "drop")
+# 
+# plot_df <- plot_df %>% dplyr::left_join(max_inc, by = "geo_unit")
+# 
+# # --- First exceedance year per geo_unit (first RL > historical max) ---
+# first_exceed_df <- plot_df %>%
+#   dplyr::arrange(geo_unit, ReturnPeriod) %>%
+#   dplyr::group_by(geo_unit) %>%
+#   dplyr::filter(ReturnLevel > max_inc_rate) %>%
+#   dplyr::slice_head(n = 1) %>%
+#   dplyr::ungroup() %>%
+#   dplyr::select(geo_unit, exceed_year = ReturnPeriod) %>%
+#   dplyr::filter(!is.na(exceed_year))
+# 
+# # --- Geo info: keep exactly one row per geo_unit ---
+# geo_info <- filtered_data %>%
+#   dplyr::select(geo_unit, country, province) %>%
+#   dplyr::arrange(geo_unit) %>%
+#   dplyr::group_by(geo_unit) %>%
+#   dplyr::slice(1) %>%
+#   dplyr::ungroup()
+# 
+# # --- Join without duplicates & save ---
+# first_exceed_df <- first_exceed_df %>% dplyr::left_join(geo_info, by = "geo_unit")
+# 
+# dir.create("inference_results", showWarnings = FALSE)
+# readr::write_csv(first_exceed_df, "inference_results/POT_first_exceedance_year_with_info_PWM.csv")
+# 
+# # Preview
+# first_exceed_df
 
 ```
 
 ## 9.2 Generating the Map (PWM)
 
 ```{r}
-# helper to normalize strings (ASCII fold, upper, trim)
-norm <- function(x) trimws(stringi::stri_trans_general(toupper(as.character(x)), "Latin-ASCII"))
-
-# --- read the input table (PWM version) ---
-in_csv <- "inference_results/POT_first_exceedance_year_with_info_PWM.csv"
-df_map <- readr::read_csv(in_csv, show_col_types = FALSE) %>%
-  dplyr::filter(!is.na(exceed_year))
-if (nrow(df_map) == 0) stop("Mapping input is empty. Check PWM RLs vs historical max incidence.")
-
-# --- normalize names ---
-df_map <- df_map %>%
-  dplyr::mutate(
-    area_norm    = norm(geo_unit),
-    country_norm = norm(country),
-    region_norm  = ifelse(is.na(province) | province == "", NA_character_, norm(province)),
-    is_country   = is.na(region_norm)
-  ) %>%
-  dplyr::distinct(geo_unit, country_norm, region_norm, exceed_year, is_country, .keep_all = TRUE)
-
-# --- Natural Earth world polygons (Admin-0)
-world <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") |>
-         sf::st_transform(4326)
-
-# build a long “key” table: join on either name_long or name
-world_keyed <- world %>%
-  dplyr::mutate(
-    name_long_norm = norm(name_long),
-    name_norm      = norm(name)
-  ) %>%
-  dplyr::select(geometry, name_long_norm, name_norm) %>%
-  tidyr::pivot_longer(c(name_long_norm, name_norm), values_to = "join_key") %>%
-  dplyr::select(-name) %>%
-  dplyr::filter(!is.na(join_key) & join_key != "") %>%
-  dplyr::distinct(join_key, .keep_all = TRUE)
-
-# --- countries layer (admin-0)
-df_countries <- df_map %>%
-  dplyr::filter(is_country) %>%
-  dplyr::mutate(prefer_key = dplyr::if_else(!is.na(country_norm) & country_norm != "", country_norm, area_norm)) %>%
-  dplyr::distinct(geo_unit, exceed_year, prefer_key)
-
-sf_countries <- world_keyed %>%
-  dplyr::inner_join(df_countries, by = c("join_key" = "prefer_key")) %>%
-  dplyr::select(geo_unit, exceed_year, geometry)
-
-# --- regions layer (Admin-1 via GADM) ---
-df_regions <- df_map %>% dplyr::filter(!is_country)
-sf_regions <- NULL
-if (nrow(df_regions) > 0) {
-  world_names <- world %>%
-    dplyr::mutate(country_norm = norm(name_long), canonical_country = name_long) %>%
-    dplyr::select(country_norm, canonical_country) %>% dplyr::distinct()
-
-  needed_countries <- df_regions %>% dplyr::distinct(country_norm) %>%
-    dplyr::inner_join(world_names, by = "country_norm")
-
-  if (nrow(needed_countries) > 0) {
-    get_admin1 <- function(cname) {
-      g <- suppressMessages(geodata::gadm(country = cname, level = 1, path = tempdir()))
-      sf::st_as_sf(g) %>%
-        dplyr::mutate(
-          COUNTRY_norm = norm(cname),
-          NAME_1_norm  = norm(.data[["NAME_1"]])
-        ) %>%
-        dplyr::select(COUNTRY_norm, NAME_1_norm, geometry)
-    }
-    admin1_list <- lapply(needed_countries$canonical_country, get_admin1)
-    admin1_sf <- suppressWarnings(dplyr::bind_rows(admin1_list))
-
-    sf_regions <- admin1_sf %>%
-      dplyr::inner_join(df_regions,
-                        by = c("COUNTRY_norm" = "country_norm",
-                               "NAME_1_norm"  = "region_norm")) %>%
-      dplyr::select(geo_unit, exceed_year, geometry)
-  }
-}
-
-# --- combine layers (if any)
-sf_countries <- if (!is.null(sf_countries) && nrow(sf_countries) > 0) sf::st_transform(sf_countries, 4326) else NULL
-sf_regions   <- if (!is.null(sf_regions)   && nrow(sf_regions)   > 0) sf::st_transform(sf_regions,   4326) else NULL
-sf_list <- Filter(Negate(is.null), list(sf_countries, sf_regions))
-if (length(sf_list) == 0) stop("No geometries matched. Check country/province naming in the PWM CSV.")
-map_sf <- do.call(rbind, sf_list)
-
-# --- palette and factor (pin ALL legend levels) ---
-pal <- c(
-  `2`="#7f0000", `5`="#b2182b", `10`="#d6604d", `15`="#f4a582",
-  `25`="#fddbc7", `30`="#d1e5f0", `50`="#92c5de", `75`="#4393c3", `100`="#2166ac"
-)
-lvl <- names(pal)
-map_sf <- map_sf %>% dplyr::mutate(exceed_year = factor(as.character(exceed_year), levels = lvl))
-
-# --- WORLD MAP (with base outlines + white background) ---
-world_ll <- sf::st_transform(world, 4326)
-
-p <- ggplot2::ggplot() +
-  ggplot2::geom_sf(data = world_ll, fill = NA, color = "black", linewidth = 0.20) +
-  ggplot2::geom_sf(data = map_sf, ggplot2::aes(fill = exceed_year), color = "black", linewidth = 0.25) +
-  ggplot2::scale_fill_manual(values = pal, limits = lvl, breaks = lvl, drop = FALSE,
-                             name = "First exceedance\n(return years)") +
-  ggplot2::coord_sf(expand = FALSE) +
-  ggplot2::labs(
-    title = "World map by first return period exceeding max historical incidence rate — PWM",
-    subtitle = "Admin-0 (NE) and Admin-1 (GADM) where available",
-    caption  = basename(in_csv)
-  ) +
-  ggplot2::theme_minimal() +
-  ggplot2::theme(
-    panel.grid.major = ggplot2::element_blank(),
-    legend.position  = "bottom",
-    legend.box       = "horizontal",
-    plot.background  = ggplot2::element_rect(fill = "white", color = NA),
-    panel.background = ggplot2::element_rect(fill = "white", color = NA)
-  )
-
-print(p)
-dir.create("inference_results", showWarnings = FALSE)
-ggplot2::ggsave("inference_results/world_map_first_exceedance_PWM.png", p, width = 12, height = 7, dpi = 300)
-
-# --- optional crops (already had outlines; switch borders to black + white bg) ---
-world <- sf::st_transform(world, 4326)
-map_sf <- sf::st_transform(map_sf, 4326)
-
-plot_region_map <- function(xmin, xmax, ymin, ymax, filename, title){
-  bb <- sf::st_as_sfc(sf::st_bbox(c(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax), crs = 4326))
-  world_clip <- suppressWarnings(sf::st_crop(world, bb))
-  data_clip  <- suppressWarnings(sf::st_crop(map_sf, bb))
-
-  p <- ggplot2::ggplot() +
-    ggplot2::geom_sf(data = world_clip, fill = NA, color = "black", linewidth = 0.25) +
-    ggplot2::geom_sf(data = data_clip, ggplot2::aes(fill = exceed_year), color = "black", linewidth = 0.25) +
-    ggplot2::scale_fill_manual(values = pal, limits = lvl, breaks = lvl, drop = FALSE,
-                               name = "First exceedance\n(return years)") +
-    ggplot2::coord_sf(xlim = c(xmin, xmax), ylim = c(ymin, ymax), expand = FALSE) +
-    ggplot2::labs(title = title, caption = basename(in_csv)) +
-    ggplot2::theme_minimal() +
-    ggplot2::theme(
-      panel.grid.major = ggplot2::element_blank(),
-      legend.position  = "bottom",
-      legend.box       = "horizontal",
-      plot.title       = ggplot2::element_text(face = "bold"),
-      plot.background  = ggplot2::element_rect(fill = "white", color = NA),
-      panel.background = ggplot2::element_rect(fill = "white", color = NA)
-    )
-  print(p)
-  ggplot2::ggsave(file.path("inference_results", filename), p, width = 10, height = 7, dpi = 300)
-}
-
-# South America
-plot_region_map(-93, -34, -56, 13,
-  "map_south_america_first_exceedance_PWM.png",
-  "South America — First Return Period Exceeding Max Historical Incidence Rate (PWM)")
-
-# Southeast Asia
-plot_region_map(90, 155, -12, 28,
-  "map_southeast_asia_first_exceedance_PWM.png",
-  "Southeast Asia — First Return Period Exceeding Max Historical Incidence Rate (PWM)")
+# # helper to normalize strings (ASCII fold, upper, trim)
+# norm <- function(x) trimws(stringi::stri_trans_general(toupper(as.character(x)), "Latin-ASCII"))
+# 
+# # --- read the input table (PWM version) ---
+# in_csv <- "inference_results/POT_first_exceedance_year_with_info_PWM.csv"
+# df_map <- readr::read_csv(in_csv, show_col_types = FALSE) %>%
+#   dplyr::filter(!is.na(exceed_year))
+# if (nrow(df_map) == 0) stop("Mapping input is empty. Check PWM RLs vs historical max incidence.")
+# 
+# # --- normalize names ---
+# df_map <- df_map %>%
+#   dplyr::mutate(
+#     area_norm    = norm(geo_unit),
+#     country_norm = norm(country),
+#     region_norm  = ifelse(is.na(province) | province == "", NA_character_, norm(province)),
+#     is_country   = is.na(region_norm)
+#   ) %>%
+#   dplyr::distinct(geo_unit, country_norm, region_norm, exceed_year, is_country, .keep_all = TRUE)
+# 
+# # --- Natural Earth world polygons (Admin-0)
+# world <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") |>
+#          sf::st_transform(4326)
+# 
+# # build a long “key” table: join on either name_long or name
+# world_keyed <- world %>%
+#   dplyr::mutate(
+#     name_long_norm = norm(name_long),
+#     name_norm      = norm(name)
+#   ) %>%
+#   dplyr::select(geometry, name_long_norm, name_norm) %>%
+#   tidyr::pivot_longer(c(name_long_norm, name_norm), values_to = "join_key") %>%
+#   dplyr::select(-name) %>%
+#   dplyr::filter(!is.na(join_key) & join_key != "") %>%
+#   dplyr::distinct(join_key, .keep_all = TRUE)
+# 
+# # --- countries layer (admin-0)
+# df_countries <- df_map %>%
+#   dplyr::filter(is_country) %>%
+#   dplyr::mutate(prefer_key = dplyr::if_else(!is.na(country_norm) & country_norm != "", country_norm, area_norm)) %>%
+#   dplyr::distinct(geo_unit, exceed_year, prefer_key)
+# 
+# sf_countries <- world_keyed %>%
+#   dplyr::inner_join(df_countries, by = c("join_key" = "prefer_key")) %>%
+#   dplyr::select(geo_unit, exceed_year, geometry)
+# 
+# # --- regions layer (Admin-1 via GADM) ---
+# df_regions <- df_map %>% dplyr::filter(!is_country)
+# sf_regions <- NULL
+# if (nrow(df_regions) > 0) {
+#   world_names <- world %>%
+#     dplyr::mutate(country_norm = norm(name_long), canonical_country = name_long) %>%
+#     dplyr::select(country_norm, canonical_country) %>% dplyr::distinct()
+# 
+#   needed_countries <- df_regions %>% dplyr::distinct(country_norm) %>%
+#     dplyr::inner_join(world_names, by = "country_norm")
+# 
+#   if (nrow(needed_countries) > 0) {
+#     get_admin1 <- function(cname) {
+#       g <- suppressMessages(geodata::gadm(country = cname, level = 1, path = tempdir()))
+#       sf::st_as_sf(g) %>%
+#         dplyr::mutate(
+#           COUNTRY_norm = norm(cname),
+#           NAME_1_norm  = norm(.data[["NAME_1"]])
+#         ) %>%
+#         dplyr::select(COUNTRY_norm, NAME_1_norm, geometry)
+#     }
+#     admin1_list <- lapply(needed_countries$canonical_country, get_admin1)
+#     admin1_sf <- suppressWarnings(dplyr::bind_rows(admin1_list))
+# 
+#     sf_regions <- admin1_sf %>%
+#       dplyr::inner_join(df_regions,
+#                         by = c("COUNTRY_norm" = "country_norm",
+#                                "NAME_1_norm"  = "region_norm")) %>%
+#       dplyr::select(geo_unit, exceed_year, geometry)
+#   }
+# }
+# 
+# # --- combine layers (if any)
+# sf_countries <- if (!is.null(sf_countries) && nrow(sf_countries) > 0) sf::st_transform(sf_countries, 4326) else NULL
+# sf_regions   <- if (!is.null(sf_regions)   && nrow(sf_regions)   > 0) sf::st_transform(sf_regions,   4326) else NULL
+# sf_list <- Filter(Negate(is.null), list(sf_countries, sf_regions))
+# if (length(sf_list) == 0) stop("No geometries matched. Check country/province naming in the PWM CSV.")
+# map_sf <- do.call(rbind, sf_list)
+# 
+# # --- palette and factor (pin ALL legend levels) ---
+# pal <- c(
+#   `2`="#7f0000", `5`="#b2182b", `10`="#d6604d", `15`="#f4a582",
+#   `25`="#fddbc7", `30`="#d1e5f0", `50`="#92c5de", `75`="#4393c3", `100`="#2166ac"
+# )
+# lvl <- names(pal)
+# map_sf <- map_sf %>% dplyr::mutate(exceed_year = factor(as.character(exceed_year), levels = lvl))
+# 
+# # --- WORLD MAP (with base outlines + white background) ---
+# world_ll <- sf::st_transform(world, 4326)
+# 
+# p <- ggplot2::ggplot() +
+#   ggplot2::geom_sf(data = world_ll, fill = NA, color = "black", linewidth = 0.20) +
+#   ggplot2::geom_sf(data = map_sf, ggplot2::aes(fill = exceed_year), color = "black", linewidth = 0.25) +
+#   ggplot2::scale_fill_manual(values = pal, limits = lvl, breaks = lvl, drop = FALSE,
+#                              name = "First exceedance\n(return years)") +
+#   ggplot2::coord_sf(expand = FALSE) +
+#   ggplot2::labs(
+#     title = "World map by first return period exceeding max historical incidence rate — PWM",
+#     subtitle = "Admin-0 (NE) and Admin-1 (GADM) where available",
+#     caption  = basename(in_csv)
+#   ) +
+#   ggplot2::theme_minimal() +
+#   ggplot2::theme(
+#     panel.grid.major = ggplot2::element_blank(),
+#     legend.position  = "bottom",
+#     legend.box       = "horizontal",
+#     plot.background  = ggplot2::element_rect(fill = "white", color = NA),
+#     panel.background = ggplot2::element_rect(fill = "white", color = NA)
+#   )
+# 
+# print(p)
+# dir.create("inference_results", showWarnings = FALSE)
+# ggplot2::ggsave("inference_results/world_map_first_exceedance_PWM.png", p, width = 12, height = 7, dpi = 300)
+# 
+# # --- optional crops (already had outlines; switch borders to black + white bg) ---
+# world <- sf::st_transform(world, 4326)
+# map_sf <- sf::st_transform(map_sf, 4326)
+# 
+# plot_region_map <- function(xmin, xmax, ymin, ymax, filename, title){
+#   bb <- sf::st_as_sfc(sf::st_bbox(c(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax), crs = 4326))
+#   world_clip <- suppressWarnings(sf::st_crop(world, bb))
+#   data_clip  <- suppressWarnings(sf::st_crop(map_sf, bb))
+# 
+#   p <- ggplot2::ggplot() +
+#     ggplot2::geom_sf(data = world_clip, fill = NA, color = "black", linewidth = 0.25) +
+#     ggplot2::geom_sf(data = data_clip, ggplot2::aes(fill = exceed_year), color = "black", linewidth = 0.25) +
+#     ggplot2::scale_fill_manual(values = pal, limits = lvl, breaks = lvl, drop = FALSE,
+#                                name = "First exceedance\n(return years)") +
+#     ggplot2::coord_sf(xlim = c(xmin, xmax), ylim = c(ymin, ymax), expand = FALSE) +
+#     ggplot2::labs(title = title, caption = basename(in_csv)) +
+#     ggplot2::theme_minimal() +
+#     ggplot2::theme(
+#       panel.grid.major = ggplot2::element_blank(),
+#       legend.position  = "bottom",
+#       legend.box       = "horizontal",
+#       plot.title       = ggplot2::element_text(face = "bold"),
+#       plot.background  = ggplot2::element_rect(fill = "white", color = NA),
+#       panel.background = ggplot2::element_rect(fill = "white", color = NA)
+#     )
+#   print(p)
+#   ggplot2::ggsave(file.path("inference_results", filename), p, width = 10, height = 7, dpi = 300)
+# }
+# 
+# # South America
+# plot_region_map(-93, -34, -56, 13,
+#   "map_south_america_first_exceedance_PWM.png",
+#   "South America — First Return Period Exceeding Max Historical Incidence Rate (PWM)")
+# 
+# # Southeast Asia
+# plot_region_map(90, 155, -12, 28,
+#   "map_southeast_asia_first_exceedance_PWM.png",
+#   "Southeast Asia — First Return Period Exceeding Max Historical Incidence Rate (PWM)")
 
 ```
 
@@ -3324,7 +3520,6 @@ code taken from Viola on WhatsApp 20 August 12.40pm
 # 
 # if (!requireNamespace("evir", quietly = TRUE)) stop("Please install 'evir'")
 # if (!requireNamespace("patchwork", quietly = TRUE)) stop("Please install 'patchwork'")
-library(patchwork)
 
 # Use ONE threshold per geo_unit from pot_mle (if multiple rows exist, take the one with most exceedances)
 thr_lookup <- pot_mle %>%
