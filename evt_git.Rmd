@@ -8,6 +8,8 @@ output: html_document
 # SETUP
 
 ```{r }
+# testing github-rstudio connection link to see if it works!
+
 rm(list = ls())
 library(gnFit)
 library(tidyverse)
