@@ -924,9 +924,43 @@ X <- X[!is.na(X)]
 
 
 # === Save each method's results as CSV ===
-write.csv(do.call(rbind, gpd_results_mle), file.path(out_dir, "gpd_results_mle.csv"), row.names = FALSE)
-write.csv(do.call(rbind, gpd_results_pmle), file.path(out_dir, "gpd_results_pmle.csv"), row.names = FALSE)
-write.csv(do.call(rbind, gpd_results_pwm), file.path(out_dir, "gpd_results_pwm.csv"), row.names = FALSE)
+write.csv(do.call(rbind, gpd_results_mle), file.path(out_dir, "gpd_results_mle.csv"), row.names = FALSE)    # 8,722 rows
+write.csv(do.call(rbind, gpd_results_pmle), file.path(out_dir, "gpd_results_pmle.csv"), row.names = FALSE)  # 11,642 rows
+write.csv(do.call(rbind, gpd_results_pwm), file.path(out_dir, "gpd_results_pwm.csv"), row.names = FALSE)    # 11,642 rows
+
+```
+
+### 3.2.2 Quick Double-Check on MLE/PWM/PMLE units
+
+```{r}
+tibble::tibble(
+  method = c("MLE", "PMLE", "PWM"),
+  n_geo_units = c(
+    length(unique(read.csv("pot_results/threshold_selection/fits/gpd_results_mle.csv")$geo_unit)),
+    length(unique(read.csv("pot_results/threshold_selection/fits/gpd_results_pmle.csv")$geo_unit)),
+    length(unique(read.csv("pot_results/threshold_selection/fits/gpd_results_pwm.csv")$geo_unit))
+  )
+)
+```
+
+#### 3.2.2.1 Checking the Intersection Between PMLE and PWM geo_unit fits
+
+```{r}
+# Load results
+pmle_units <- unique(read.csv("pot_results/threshold_selection/fits/gpd_results_pmle.csv")$geo_unit)
+pwm_units  <- unique(read.csv("pot_results/threshold_selection/fits/gpd_results_pwm.csv")$geo_unit)
+
+# Count sizes
+length(pmle_units)   # should be 614
+length(pwm_units)    # should be 614
+
+# Intersection
+common_units <- intersect(pmle_units, pwm_units)
+length(common_units) # if this = 614, then identical sets
+
+# Just to be thorough: differences
+setdiff(pmle_units, pwm_units) # should be empty
+setdiff(pwm_units, pmle_units) # should be empty
 
 ```
 
@@ -1037,6 +1071,60 @@ test_iid(file.path(fits_dir, "gpd_results_pmle.csv"),
 
 ```
 
+### 3.3.3 IID Headline Statistics
+
+```{r}
+sum_dir <- "pot_results/threshold_selection/summaries"
+
+iid_files <- tibble(
+  method = c("MLE","PMLE","PWM"),
+  path   = file.path(sum_dir, c("iid_results_mle.csv",
+                                "iid_results_pmle.csv",
+                                "iid_results_pwm.csv"))
+)
+
+best_files <- tibble(
+  method = c("MLE","PMLE","PWM"),
+  path   = file.path(sum_dir, c("best_iid_thresholds_mle.csv",
+                                "best_iid_thresholds_pmle.csv",
+                                "best_iid_thresholds_pwm.csv"))
+)
+
+iid <- iid_files %>% mutate(df = map(path, read_csv))
+best <- best_files %>% mutate(df = map(path, read_csv))
+
+# 1) IID pass rates (per method)
+iid_summary <- iid %>%
+  mutate(
+    # candidate geo_units seen at any threshold
+    cand_units = map_int(df, ~ n_distinct(.x$geo_unit)),
+    # total candidate thresholds tested
+    cand_thresholds = map_int(df, nrow)
+  ) %>%
+  select(method, cand_units, cand_thresholds)
+
+best_summary <- best %>%
+  mutate(
+    pass_units = map_int(df, ~ n_distinct(.x$geo_unit)),
+    pass_thresholds = map_int(df, nrow)
+  ) %>%
+  select(method, pass_units, pass_thresholds)
+
+iid_overview <- iid_summary %>%
+  inner_join(best_summary, by = "method") %>%
+  mutate(
+    pct_units_with_IID_pass = round(100 * pass_units / cand_units, 1),
+    pct_thresholds_passing  = round(100 * pass_thresholds / cand_thresholds, 1)
+  )
+
+print(iid_overview)
+# method  cand_units cand_thresholds  pass_units  pass_thresholds   pct_units_with_IID_pass   pct_thresholds_passing
+# MLE	    580	       8721	            463	        463	              79.8	                    5.3
+# PWM     588	       10919	          540	        540	              91.8                      4.9
+# PMLE  	588	       10919	          540         540	              91.8	                    4.9
+
+```
+
 ## 3.4 Threshold Selection (Rule-Based)
 ### 3.4.1 Define Selection Function (select_iid_thresholds)
 
@@ -1074,13 +1162,13 @@ sum_dir <- "pot_results/threshold_selection/summaries"
 dir.create(sum_dir, recursive = TRUE, showWarnings = FALSE)
 
 select_iid_thresholds(file.path(sum_dir, "iid_results_mle.csv"),
-                      file.path(sum_dir, "best_iid_thresholds_mle.csv"))
+                      file.path(sum_dir, "best_iid_thresholds_mle.csv")) # 463 rows
 
 select_iid_thresholds(file.path(sum_dir, "iid_results_pwm.csv"),
-                      file.path(sum_dir, "best_iid_thresholds_pwm.csv"))
+                      file.path(sum_dir, "best_iid_thresholds_pwm.csv")) # 540 rows
 
 select_iid_thresholds(file.path(sum_dir, "iid_results_pmle.csv"),
-                      file.path(sum_dir, "best_iid_thresholds_pmle.csv"))
+                      file.path(sum_dir, "best_iid_thresholds_pmle.csv")) # 540 rows
 
 ```
 
@@ -1357,6 +1445,7 @@ write_csv(gof_pwm, file.path(gof_dir, "GPD_PWM_fit_statistics.csv"))
 ## 3.6 Estimator Choice (Deciding Between MLE, PMLE, PWM) 
 building a comparison table; picking best estimator per geo_unit
 
+### OLD VERSION
 ```{r}
 # === Load GOF results ===
 mle <- read_csv(file.path(gof_dir, "GPD_MLE_fit_statistics.csv")) %>% mutate(method = "MLE")
@@ -1366,6 +1455,11 @@ pwm  <- read_csv(file.path(gof_dir, "GPD_PWM_fit_statistics.csv")) %>% mutate(me
 # === Combine all methods ===
 all_gof <- bind_rows(mle, pmle, pwm)
 
+# GEO_UNIT COUNT for each method before filtering
+table(all_gof$method)
+# MLE PMLE  PWM 
+#  463  540  540 
+
 # === Filter out rows with NA or Inf in relevant columns ===
 all_gof_clean <- all_gof %>%
   filter(
@@ -1373,6 +1467,11 @@ all_gof_clean <- all_gof %>%
     !is.na(ChiSq_p), is.finite(ChiSq_p),
     !is.na(AD_p), is.finite(AD_p)
   )
+
+# GEO_UNIT COUNT for each method after filtering (part 1)
+table(all_gof_clean$method)
+# MLE PMLE PWM 
+# 302 323  490
 
 # === Count p-values > 0.05 for each test by method ===
 gof_summary <- all_gof_clean %>%
@@ -1387,7 +1486,6 @@ gof_summary <- all_gof_clean %>%
 # === Show summary ===
 print(gof_summary)
 
-
 # === Combine all methods ===
 all_gof <- bind_rows(mle, pmle, pwm)
 
@@ -1396,6 +1494,11 @@ all_gof_clean <- all_gof %>%
   filter(
     is.finite(AIC), is.finite(BIC), is.finite(PPCC)
   )
+
+# GEO_UNIT COUNT for each method after filtering (part 2)
+table(all_gof_clean$method)
+# MLE PMLE  PWM 
+#  407  540  515
 
 # === Compute mean AIC, BIC, and PPCC for each method ===
 mean_stats <- all_gof_clean %>%
@@ -1420,13 +1523,108 @@ print(mean_stats %>% select(method, mean_PPCC))
 # NEW GOF FUNCTION TEST RESULTS
 # lower AIC/BIC is better
 # higher PPCC is better
+# MLE out of 463
+# PMLE out of 540
+# PWM out of 540
 #         KS_pass.     ChiSq_pass.    AD_pass.    mean_AIC.    mean_BIC.    mean_PPCC
-# MLE	    298	         171	          251	        60.03.       60.75        0.960
+# MLE	    298	         171	          251	        60.03.       60.75        0.960 
 # PMLE	  318	         183	          274	        61.54        62.09        0.963
 # PWM	    485	         283 	          426	        65.29        65.78        0.965
-
-
 ```
+}
+### NEW VERSION
+```{r}
+# === Load GOF results ===
+mle <- read_csv(file.path(gof_dir, "GPD_MLE_fit_statistics.csv")) %>% mutate(method = "MLE")
+pmle <- read_csv(file.path(gof_dir, "GPD_PMLE_fit_statistics.csv")) %>% mutate(method = "PMLE")
+pwm  <- read_csv(file.path(gof_dir, "GPD_PWM_fit_statistics.csv")) %>% mutate(method = "PWM")
+
+# === Combine all methods ===
+all_gof <- bind_rows(mle, pmle, pwm)
+
+# GEO_UNIT COUNT for each method before filtering
+table(all_gof$method)
+# MLE PMLE  PWM 
+#  463  540  540 
+
+# === (A) P-value metrics: KS / ChiSq / AD ===
+# EDIT: Keep a separate object for p-value filtering so denominators are per-metric family
+all_gof_pvals <- all_gof %>%
+  filter(is.finite(KS_p), is.finite(ChiSq_p), is.finite(AD_p))
+
+
+# GEO_UNIT COUNT for each method after filtering (p-values)
+table(all_gof_pvals$method)
+# MLE PMLE  PWM 
+# 302 323   490
+
+
+# === Count p-values > 0.05 for each test by method ===
+# EDIT: Summarise with correct denominators per method (valid rows for each test)
+gof_summary <- all_gof_pvals %>%
+  group_by(method) %>%
+  summarise(
+    num_geounits = n(),
+    KS_n      = sum(is.finite(KS_p)),
+    KS_pass   = sum(KS_p > 0.05, na.rm = TRUE),
+    ChiSq_n   = sum(is.finite(ChiSq_p)),
+    ChiSq_pass= sum(ChiSq_p > 0.05, na.rm = TRUE),
+    AD_n      = sum(is.finite(AD_p)),
+    AD_pass   = sum(AD_p > 0.05, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    KS_pct    = round(100 * KS_pass / KS_n, 1),
+    ChiSq_pct = round(100 * ChiSq_pass / ChiSq_n, 1),
+    AD_pct    = round(100 * AD_pass / AD_n, 1)
+  )
+
+# === Show summary ===
+gof_summary <- gof_summary %>% 
+  select(method, num_geounits, KS_pass, ChiSq_pass, AD_pass, KS_pct, ChiSq_pct, AD_pct)
+print(gof_summary)
+
+# === (B) Fit metrics: AIC / BIC / PPCC ===
+# EDIT: Use a separate object; don't overwrite the p-value filtered data
+all_gof_fit <- all_gof %>%
+  filter(is.finite(AIC), is.finite(BIC), is.finite(PPCC))
+
+# GEO_UNIT COUNT for each method after filtering (fit metrics)
+table(all_gof_fit$method)
+# MLE PMLE  PWM 
+#  407  540  515
+
+# === Compute mean AIC, BIC, and PPCC for each method (same denominator within family) ===
+mean_stats <- all_gof_fit %>%
+  group_by(method) %>%
+  summarise(
+    n_valid  = n(),                                   # EDIT: expose denominator
+    mean_AIC = round(mean(AIC), 3),
+    mean_BIC = round(mean(BIC), 3),
+    mean_PPCC= round(mean(PPCC), 3),
+    .groups = "drop"
+  )
+
+cat("---- Fit metrics (means; denominator = rows with finite AIC/BIC/PPCC) ----\n")
+print(mean_stats %>% select(method, n_valid, mean_AIC, mean_BIC, mean_PPCC))
+
+# NEW GOF FUNCTION TEST RESULTS
+# lower AIC/BIC is better
+# higher PPCC is better
+# (A) P-value metrics: KS / ChiSq / AD
+#         KS_pass.     ChiSq_pass.    AD_pass.    KS_pct   ChiSq_pct   AD_pct
+# MLE	    298	         171	          251	        98.7     56.6        83.1
+# PMLE	  318	         183	          274	        98.5     56.7        84.8
+# PWM	    485	         283 	          426	        99.0     57.8        86.9
+
+
+# (B) Fit metrics: AIC / BIC / PPCC
+#         mean_AIC.    mean_BIC.    mean_PPCC
+# MLE	    60.03.       60.75        0.960 
+# PMLE	  61.54        62.09        0.963
+# PWM	    65.29        65.78        0.965
+```
+
 # 4. Deciding between Block Maxima (GEV) and POT (GPD): Comparison Analysis
 
 ```{r}
@@ -1540,6 +1738,7 @@ print(mean_stats %>% select(mean_PPCC_POT, mean_PPCC_BM))
 
 
 ```
+
 ## 4.1 Excluding Rows with AD P-Value > 0.05
 
 ```{r}
@@ -2491,7 +2690,7 @@ message("Saved: ", out_pdf)
 # 7 MLE vs PWM
 ## 7.1 MLE vs PWM Head-to-Head On The SAME Thresholds From pot_mle
 
-# ---- inputs ----
+# inputs 
 # pot_mle must have: geo_unit, threshold, xi, beta  (these are the MLE params at u)
 selected <- pot_mle %>%
   dplyr::select(geo_unit, threshold, xi_mle = xi, beta_mle = beta)
@@ -2501,7 +2700,7 @@ pwm_csv <- "inference_results/MLE_vs_PWM/POT_inference_summary_PWM_100y.csv"
 inf_pwm <- readr::read_csv(pwm_csv, show_col_types = FALSE) %>%
   dplyr::select(geo_unit, xi_pwm = xi, beta_pwm = beta)
 
-# ---- helpers ----
+# helpers 
 gpd_logpdf <- function(y, xi, beta, eps=1e-10){
   if (!is.finite(beta) || beta <= 0) return(NA_real_)
   if (abs(xi) < eps) {
@@ -2520,7 +2719,7 @@ rl_stable <- function(u, xi, beta, m, eps=1e-8){
   if (abs(xi) < eps) u + beta*log(m) else u + (beta/xi)*((m^xi) - 1)
 }
 
-# ---- compare ----
+# compare 
 rows <- list()
 
 for (i in seq_len(nrow(selected))) {
@@ -2640,7 +2839,7 @@ params <- selected_mle %>%
   # left_join(inf_mle, by = "geo_unit") %>%
   left_join(inf_pwm, by = "geo_unit")
 
-# --- GPD helpers on excess scale y >= 0 ---
+# GPD helpers on excess scale y >= 0 
 gpd_logpdf <- function(y, xi, beta, eps=1e-10){
   if (!is.finite(beta) || beta <= 0) return(NA_real_)
   if (abs(xi) < eps) {
@@ -3091,7 +3290,7 @@ dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 # helper: normalize names
 norm <- function(x) trimws(stringi::stri_trans_general(toupper(as.character(x)), "Latin-ASCII"))
 
-# ---- 1) Load RLs and pivot long ----
+# 1) Load RLs and pivot long 
 inf <- read_csv(inference_csv, show_col_types = FALSE)
 
 rl_cols <- c("RL_2yr","RL_5yr","RL_10yr","RL_15yr","RL_25yr","RL_30yr","RL_50yr","RL_75yr","RL_100yr")
@@ -3106,7 +3305,7 @@ rl_long <- inf %>%
          ReturnLevel   = pmax(0, as.numeric(ReturnLevel))) %>%
   filter(is.finite(ReturnLevel))
 
-# ---- 2) Join geo info (country / province) ----
+# 2) Join geo info (country / province) 
 geo_source <- if (exists("data")) data else if (exists("filtered_data")) filtered_data else NULL
 if (is.null(geo_source) || !all(c("geo_unit","country") %in% names(geo_source))) {
   stop("Need a data frame 'data' or 'filtered_data' with at least: geo_unit, country, (optional) province.")
@@ -3119,8 +3318,8 @@ geo_info <- geo_source %>%
 
 rl_long <- rl_long %>% left_join(geo_info, by = "geo_unit")
 
-# ---- 3) Build sf polygons from (country/province) ----
-# --- robust: build sf polygons from (country / province) ----------------------
+# 3) Build sf polygons from (country/province) 
+# robust: build sf polygons from (country / province) 
 build_map_sf <- function(df_vals) {
   df_map <- df_vals %>%
     dplyr::mutate(
@@ -3205,7 +3404,7 @@ build_map_sf <- function(df_vals) {
 }
 
 
-# ---- 4) Global color scale (80th pct cap; at least 200) ----
+# 4) Global color scale (80th pct cap; at least 200) 
 global_min <- 0
 global_max <- max(quantile(rl_long$ReturnLevel, 0.8, na.rm = TRUE), 200)
 
@@ -3225,7 +3424,7 @@ scale_fill_rl <- function(lims) {
   }
 }
 
-# ---- 5) Plot helper (world / SA / SEA) ----
+# 5) Plot helper (world / SA / SEA) 
 plot_three_views <- function(map_sf, title_prefix, out_subdir) {
   world  <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf") %>% st_transform(4326)
 
@@ -3279,7 +3478,7 @@ plot_three_views <- function(map_sf, title_prefix, out_subdir) {
             paste0(title_prefix, " — Southeast Asia"))
 }
 
-# ---- 6) Make maps for all 9 return periods ----
+# 6) Make maps for all 9 return periods 
 for (T_years in c(2,5,10,15,25,30,50,75,100)) {
   dfT <- rl_long %>%
     filter(ReturnPeriod == T_years, is.finite(ReturnLevel))
@@ -3515,7 +3714,7 @@ for (T_years in c(2,5,10,15,25,30,50,75,100)) {
 code taken from Viola on WhatsApp 20 August 12.40pm
 
 ```{r}
-# --- Minimal 3-panel per geo_unit: incidence + xi + beta ----------------------
+# Minimal 3-panel per geo_unit: incidence + xi + beta 
 
 # 
 # if (!requireNamespace("evir", quietly = TRUE)) stop("Please install 'evir'")
@@ -3541,7 +3740,7 @@ cases_df <- filtered_data %>%
 # Optional: drop units with no threshold
 cases_df <- cases_df %>% filter(is.finite(threshold))
 
-# ================== Semester fits (xi, beta) & 3-panel plots ==================
+# Semester fits (xi, beta) & 3-panel plots 
 
 # Fixed x-axis window for all plots
 X_MIN   <- 2010
@@ -3582,7 +3781,7 @@ res_sem <- cases_df %>%
   ) %>%
   select(-est)
 
-# ---------- plotting helpers ----------
+# plotting helpers 
 plot_incidence <- function(d, unit) {
   thr_u <- unique(na.omit(d$threshold))
   ggplot(d, aes(date, inc_rate)) +
@@ -3622,7 +3821,7 @@ plot_param <- function(df_sem, unit, ycol = c("xi","beta")) {
   }
 }
 
-# ---------- export multipage PDF ----------
+# export multipage PDF 
 out_pdf <- "incidence_xi_beta_by_geounit.pdf"
 geo     <- sort(unique(cases_df$geo_unit))
 
