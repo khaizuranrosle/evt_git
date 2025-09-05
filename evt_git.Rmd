@@ -1612,20 +1612,21 @@ print(mean_stats %>% select(method, n_valid, mean_AIC, mean_BIC, mean_PPCC))
 # lower AIC/BIC is better
 # higher PPCC is better
 # (A) P-value metrics: KS / ChiSq / AD
-#         KS_pass.     ChiSq_pass.    AD_pass.    KS_pct   ChiSq_pct   AD_pct
-# MLE	    298	         171	          251	        98.7     56.6        83.1
-# PMLE	  318	         183	          274	        98.5     56.7        84.8
-# PWM	    485	         283 	          426	        99.0     57.8        86.9
+#         num_geounits  KS_pass.     ChiSq_pass.    AD_pass.    KS_pct   ChiSq_pct   AD_pct
+# MLE	    302           298	         171	          251	        98.7     56.6        83.1
+# PMLE	  323           318	         183	          274	        98.5     56.7        84.8
+# PWM	    490           485	         283 	          426	        99.0     57.8        86.9
 
 
 # (B) Fit metrics: AIC / BIC / PPCC
-#         mean_AIC.    mean_BIC.    mean_PPCC
-# MLE	    60.03.       60.75        0.960 
-# PMLE	  61.54        62.09        0.963
-# PWM	    65.29        65.78        0.965
+#         num_geounits  mean_AIC.    mean_BIC.    mean_PPCC
+# MLE	    407           60.03.       60.75        0.960 
+# PMLE	  540           61.54        62.09        0.963
+# PWM	    515           65.29        65.78        0.965
 ```
 
 # 4. Deciding between Block Maxima (GEV) and POT (GPD): Comparison Analysis
+## OLD VERSION
 
 ```{r}
 # Rename columns for alignment
@@ -1728,7 +1729,7 @@ print(mean_stats %>% select(mean_BIC_POT, mean_BIC_BM))
 cat("\n---- Mean PPCC ----\n")
 print(mean_stats %>% select(mean_PPCC_POT, mean_PPCC_BM))
 
-# NEW POT VS BM TEST RESULTS
+# OLD POT VS BM TEST RESULTS
 # lower AIC/BIC is better
 # higher PPCC is better
 #         KS_pass.     ChiSq_pass.    AD_pass     mean_AIC.    mean_BIC.    mean_PPCC
@@ -1737,6 +1738,104 @@ print(mean_stats %>% select(mean_PPCC_POT, mean_PPCC_BM))
 
 
 
+```
+## NEW VERSION
+
+```{r}
+# Clean POT (MLE) 
+pot_clean <- mle %>%
+  rename(
+    AIC_POT = AIC,
+    BIC_POT = BIC,
+    KS_stat_POT = KS_stat,
+    KS_pval_POT = KS_p,
+    ChiSq_stat_POT = ChiSq_stat,
+    ChiSq_p_POT = ChiSq_p,
+    AD_stat_POT = AD_stat,
+    AD_pval_POT = AD_p,
+    PPCC_POT = PPCC
+  ) %>% 
+  filter(
+    is.finite(KS_pval_POT), is.finite(ChiSq_p_POT), is.finite(AD_pval_POT),
+    is.finite(AIC_POT), is.finite(BIC_POT), is.finite(PPCC_POT)
+  )
+
+# Clean BM (GEV) 
+bm_clean <- gev_fit_stats %>%
+  rename(
+    AIC_BM = AIC,
+    BIC_BM = BIC,
+    KS_stat_BM = KS_stat,
+    KS_pval_BM = KS_pval,
+    ChiSq_stat_BM = ChiSq_stat,
+    ChiSq_p_BM = ChiSq_pval,
+    AD_stat_BM = AD_stat,
+    AD_pval_BM = AD_pval,
+    PPCC_BM = PPCC
+  ) %>%
+  filter(
+    is.finite(KS_pval_BM), is.finite(ChiSq_p_BM), is.finite(AD_pval_BM),
+    is.finite(AIC_BM), is.finite(BIC_BM), is.finite(PPCC_BM)
+  )
+
+# Summarise GOF test results separately 
+potbm_summary <- bind_rows(
+  pot_clean %>%
+    summarise(
+      Method = "POT",
+      n_units = n(),
+      KS_pass = sum(KS_pval_POT > 0.05, na.rm = TRUE),
+      KS_pct  = round(100 * KS_pass / n(), 1),
+      ChiSq_pass = sum(ChiSq_p_POT > 0.05, na.rm = TRUE),
+      ChiSq_pct  = round(100 * ChiSq_pass / n(), 1),
+      AD_pass = sum(AD_pval_POT > 0.05, na.rm = TRUE),
+      AD_pct  = round(100 * AD_pass / n(), 1)
+    ),
+  bm_clean %>%
+    summarise(
+      Method = "BM",
+      n_units = n(),
+      KS_pass = sum(KS_pval_BM > 0.05, na.rm = TRUE),
+      KS_pct  = round(100 * KS_pass / n(), 1),
+      ChiSq_pass = sum(ChiSq_p_BM > 0.05, na.rm = TRUE),
+      ChiSq_pct  = round(100 * ChiSq_pass / n(), 1),
+      AD_pass = sum(AD_pval_BM > 0.05, na.rm = TRUE),
+      AD_pct  = round(100 * AD_pass / n(), 1)
+    )
+)
+
+cat("---- P-value Test Summary (p > 0.05) ----\n")
+print(potbm_summary)
+
+# === Summarise fit metrics (mean AIC/BIC/PPCC) separately ===
+mean_stats <- bind_rows(
+  pot_clean %>%
+    summarise(
+      Method = "POT",
+      n_valid = n(),
+      mean_AIC = round(mean(AIC_POT, na.rm = TRUE), 2),
+      mean_BIC = round(mean(BIC_POT, na.rm = TRUE), 2),
+      mean_PPCC = round(mean(PPCC_POT, na.rm = TRUE), 3)
+    ),
+  bm_clean %>%
+    summarise(
+      Method = "BM",
+      n_valid = n(),
+      mean_AIC = round(mean(AIC_BM, na.rm = TRUE), 2),
+      mean_BIC = round(mean(BIC_BM, na.rm = TRUE), 2),
+      mean_PPCC = round(mean(PPCC_BM, na.rm = TRUE), 3)
+    )
+)
+
+cat("\n---- Fit Metrics (means) ----\n")
+print(mean_stats)
+
+# NEW POT VS BM TEST RESULTS
+# lower AIC/BIC is better
+# higher PPCC is better
+#         n_units   KS_pass  KS_pct   ChiSq_pass  ChiSq_pct  AD_pass  AD_pct  mean_AIC  mean_BIC  mean_PPCC
+# POT     302       298	     98.7	    171         56.5       251      83.1    73.1      74.1      0.97
+# BM  	  253       241	     95.3     98          38.7       230      90.9    87.6      88.6      0.95
 ```
 
 ## 4.1 Excluding Rows with AD P-Value > 0.05
@@ -1750,7 +1849,7 @@ gev_clean <- gev_clean %>%
 
 # just rows with AD > 0.05
 # from 463 to 251 
-pot_mle <- mle_clean %>%
+pot_mle <- pot_clean %>%
   filter(AD_pval_POT > 0.05) %>%
   select(1:8)
 
@@ -1872,8 +1971,8 @@ map_sf <- build_map_sf(thr_df)
 
 # 3) Color scale & legend 
 global_min <- 0
-# global_max <- max(quantile(map_sf$threshold, 0.99, na.rm = TRUE), 50)
-global_max <- max(map_sf$threshold)
+global_max <- max(quantile(map_sf$threshold, 0.85, na.rm = TRUE), 50)
+
 
 greens_to_reds <- rev(brewer.pal(9, "RdYlGn"))  # green low → red high
 
@@ -1925,6 +2024,12 @@ plot_three_views <- function(sf_data, title_prefix, out_subdir) {
 # 5) Draw & save 
 plot_three_views(map_sf, "Threshold (POT, u)", out_dir)
 message("Saved threshold maps in: ", out_dir)
+
+```
+
+# ADDITION: PROVINCE NAMES AND TROPICAL LINES
+
+```{r}
 
 ```
 
