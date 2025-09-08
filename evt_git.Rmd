@@ -3943,3 +3943,60 @@ dev.off()
 cat("Saved:", out_pdf, "\n")
 
 ```
+
+# << VIOLA ADDITION 5 SEP 1805 >>
+# eventually 
+```{r}
+
+# how many available data we have 
+years_per_unit <- data %>%
+  group_by(geo_unit) %>%
+  summarise(
+    n_years = n_distinct(year),
+    has_recent = any(year >= 2020)   # flag binario: 1 at least 1 year after >= 2020
+  ) %>%
+  mutate(in_first_exceed = ifelse(geo_unit %in% first_exceed_df$geo_unit, 1, 0))
+
+head(years_per_unit)
+sum(years_per_unit$n_years == 14)
+
+```
+
+```{r}
+years_per_unit <- years_per_unit %>%
+  mutate(in_first_exceed = ifelse(geo_unit %in% first_exceed_df$geo_unit, 1, 0))
+```
+
+```{r}
+years_per_unit %>%
+  group_by(in_first_exceed) %>%
+  summarise(
+    mean_years = mean(n_years),
+    median_years = median(n_years),
+    sd_years = sd(n_years),
+    n_units = n()
+  )
+```
+
+```{r}
+cor.test(years_per_unit$n_years, years_per_unit$in_first_exceed)
+```
+
+
+```{r}
+glm(in_first_exceed ~ n_years, data = years_per_unit, family = binomial) %>%
+  summary()
+```
+
+
+```{r}
+# table
+table(years_per_unit$has_recent, years_per_unit$in_first_exceed)
+
+# CHI SQUARE TEST
+chisq.test(table(years_per_unit$has_recent, years_per_unit$in_first_exceed))
+
+# logistic model
+summary(glm(in_first_exceed ~ has_recent, 
+            data = years_per_unit, family = binomial))
+```
