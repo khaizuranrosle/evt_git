@@ -71,6 +71,17 @@ data <- data %>%
 ## inc rate essentially represents "Annual Dengue Cases per 100,000 Population"
 
 data # from 46,813 to 45,826 rows of data (filtered out 987 rows)
+
+library(dplyr)
+
+# find geo_units / province_codes with missing province names
+missing_province_names <- filtered_data %>%
+  filter(is.na(province) | province == "") %>%
+  filter(!is.na(province_code) & province_code != "") %>%
+  distinct(country, country_code, geo_unit, province_code)
+
+print(missing_province_names, n = Inf)
+
 ```
 
 
