@@ -1,4 +1,3 @@
-dataset_2010_2023
 country,country_code,province,province_code,year,month,date,total_cases,population
 AFGHANISTAN,AFG,NA,AFG,2021,9,2021-09-01,51,37912199
 AFGHANISTAN,AFG,NA,AFG,2021,10,2021-10-01,288,37912199
