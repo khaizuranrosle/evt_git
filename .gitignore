@@ -14,3 +14,4 @@ bm_results/
 pot_results/
 inference_results/
 gadm_cache/
+*.pdf
