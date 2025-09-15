@@ -2465,10 +2465,37 @@ for (i in seq_len(nrow(pot_mle))) {
 
 # combine into one dataframe
 pot_inference_df <- dplyr::bind_rows(pot_inference_summary)
-pot_inference_df
 
 # save to csv
 write.csv(pot_inference_df, "inference_results/POT_inference_summary_100y.csv", row.names = FALSE)
+
+# argentina values table to view return levels and max_inc_rates
+pot_inference_df %>% select(geo_unit, max_inc_rate, RL_2yr, RL_5yr, RL_10yr, RL_15yr, RL_100yr)
+
+```
+
+### << NEW >> 5.1.1 code to extract numbers for JT
+
+```{r}
+# define exact matches and pattern-based matches
+regions_exact <- c("YEM", "AFG")
+
+# pattern-based (northern Vietnam, Cambodia, central Malaysia)
+regions_pattern <- c("^AR", "^VN", "^KH", "^MY")
+
+# filter dataset
+subset_df <- pot_inference_df %>%
+  filter(geo_unit %in% regions_exact | 
+         grepl(paste(regions_pattern, collapse = "|"), geo_unit)) %>%
+  select(geo_unit, max_inc_rate, mean_inc_rate, median_inc_rate,
+         RL_2yr, RL_5yr, RL_10yr, RL_15yr)
+
+# optional: round values for readability
+subset_df <- subset_df %>%
+  mutate(across(starts_with("RL_"), ~ round(.x, 1)),
+         across(ends_with("_inc_rate"), ~ round(.x, 1)))
+
+subset_df
 
 ```
 
