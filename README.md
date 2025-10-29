@@ -1,3 +1,4 @@
+Inferring The Global Risk of Dengue Outbreaks.
 Dengue is an escalating global health challenge, with increasing geographic spread beyond endemic tropical and subtropical regions. 
 While most studies on the burden of dengue are focused on mean outcomes, they fail to capture extreme events, such as dengue outbreaks, which may disproportionately strain healthcare systems. 
 Here, we analysed 42,193 records of global reported monthly dengue incidence rates from 2010 to 2023 across 693 administrative units, and applied methods from extreme value theory (EVT) to characterise the tail-risk of dengue outbreaks. 
